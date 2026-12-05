@@ -1,5 +1,5 @@
 # Pinned Flow runtime shared by production and isolated non-publishing validation.
-FROM python:3.11-slim
+FROM python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535
 ARG TARGETARCH
 # Retain the browser validated with the pinned CLI across image rebuilds.
 ARG CHROME_VERSION=154.0.8037.97-1
