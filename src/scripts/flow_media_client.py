@@ -462,6 +462,7 @@ class FlowMediaClient:
             pre_submit = sum(a['submission'] == 'not_attempted' for a in attempts)
             # Popup blocks send nothing, so they are counted apart and never use up attempts.
             ui_blocks = int(saved.get('ui_blocks') or 0)
+            unknown_errors = int(saved.get('unknown_errors') or 0)
             current=FlowMediaClient._read_diagnostics(diagnostics)
             identified=bool(current.get('retrieval',{}).get('candidate'))
             last_sent_failure = (submitted[-1].get('failure') or {}) if submitted else {}
@@ -489,6 +490,12 @@ class FlowMediaClient:
                                 f'Flow {stage}: succeeded after {ui_blocks} popup block(s).')
                         except Exception:
                             pass  # A notice must never turn a finished Flow result into a failure.
+                    if unknown_errors:
+                        try:
+                            self._notify_transition(diagnostics, f'FLOW_{stage.upper()}_UNKNOWN_ERROR_CLEARED',
+                                f'Flow {stage}: succeeded after {unknown_errors} unexplained error(s).')
+                        except Exception:
+                            pass  # The finished result is independent of notification delivery.
                     return self._finish_daily(stage, output, diagnostics, 'flow')
                 except FlowCommandError as exc:
                     failure = {k: getattr(exc, k) for k in ('category', 'error_class', 'media_id', 'retryable',
@@ -501,6 +508,19 @@ class FlowMediaClient:
                               f'a Flow control; nothing was sent. The next slot retries.')
                         self._notify_transition(diagnostics, f'FLOW_{stage.upper()}_UI_BLOCKED',
                             f'Flow {stage}: a popup covered a Flow control; nothing was sent. Retrying each slot.')
+                        raise
+                    if exc.category == 'pre_submit_unknown':
+                        incident = self._read_diagnostics(diagnostics).get('last_cli_error', {}).get('incident', '')
+                        self._write_diagnostics(diagnostics, {'pending_attempt': None,
+                            'unknown_errors': unknown_errors + 1,
+                            'last_unknown_error': failure | {'at': time.time(), 'incident': incident}})
+                        status = f'FLOW_{stage.upper()}_UNKNOWN_ERROR'
+                        print(f'{status}_{unknown_errors + 1}: Flow {stage}: an unexplained error happened '
+                              'before anything was sent; the next slot retries.')
+                        incident_id = Path(incident).name if incident else ''
+                        self._notify_transition(diagnostics, status,
+                            f'Flow {stage}: {exc.error_class or "UnexpectedError"}'
+                            + (f' (incident {incident_id})' if incident_id else ''))
                         raise
                     attempt['failure'] = failure
                     self._save_attempt(diagnostics, attempt)
@@ -1016,6 +1036,9 @@ class FlowMediaClient:
                 category = 'pre_submit_ui_blocked'
             elif clicked:
                 category = "post_submit_error"
+            elif error_class in {'UnexpectedError', ''} and submission_state == 'not_attempted':
+                # The child did not mark a click, so defer without consuming an attempt.
+                category = 'pre_submit_unknown'
             elif bool(error.get("retryable")):
                 category = "pre_submit_transient"
             else:
@@ -1033,11 +1056,32 @@ class FlowMediaClient:
                         'class': error_class, 'detail': detail, 'http_status': error.get('status') or response.get('http_status'),
                         'catalog_operation_id': operation_id, 'remote_operation_id': remote_operation_id,
                         'rpc': re.sub(r'[^A-Za-z0-9:._-]', '', str(error.get('route') or response.get('rpc') or ''))[:80],
-                        'response': response}})
+                        'response': response, 'incident': client._incident_reference(error.get('incident'))}})
             raise FlowCommandError(command[1], category, error_class=error_class,
                                    media_id=media_id, retryable=category == 'generation_failed',
                                    detail=detail, operation_id=operation_id, submission_state=submission_state)
         return payload
+
+    @staticmethod
+    def _incident_reference(reference: object) -> str:
+        if isinstance(reference, dict):
+            reference = reference.get('path') or reference.get('id')
+        if not isinstance(reference, str):
+            return ''
+        if reference not in {'.', '..'} and re.fullmatch(r'[A-Za-z0-9._:-]{1,120}', reference):
+            return reference
+        home_value = os.getenv('GFLOW_CLI_HOME')
+        if not home_value or not Path(reference).is_absolute() or '..' in Path(reference).parts:
+            return ''
+        try:
+            home = Path(home_value).resolve()
+            relative = Path(reference).resolve().relative_to(home)
+        except (OSError, ValueError, RuntimeError):
+            return ''
+        if (len(relative.parts) > 1 and relative.parts[0] == 'incidents'
+                and all(re.fullmatch(r'[A-Za-z0-9._:-]{1,120}', part) for part in relative.parts)):
+            return relative.as_posix()
+        return ''
 
     @staticmethod
     def _owned_path(raw: str, directory: Path) -> Path:

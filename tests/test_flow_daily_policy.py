@@ -923,6 +923,133 @@ class DailyFlowPolicyTests(unittest.TestCase):
                          'pre_submit_ui_blocked')
         self.assertEqual(cli_error('migrated host: .settings-trigger-button not found'), 'pre_submit_terminal')
 
+    def test_unknown_cli_error_classification_preserves_submission_and_named_failures(self):
+        marker = self.root / 'flow_image_attempt_1.submit'
+        diagnostics = self.root / 'flow_image_diagnostics.json'
+        command = ['gflow', 'image', 't2i', 'x', '--json']
+        for name, error, extra, marked, expected in (
+            ('unknown', {'class': 'UnexpectedError'}, {}, False, 'pre_submit_unknown'),
+            ('no JSON', None, {}, False, 'pre_submit_unknown'),
+            ('marked', {'class': 'UnexpectedError'}, {}, True, 'post_submit_error'),
+            ('media ID', {'class': 'UnexpectedError'}, {'media_id': 'media'}, False, 'post_submit_error'),
+            ('selector', {'class': 'UiSelectorDriftError', 'detail': 'settings not found'}, {}, False, 'pre_submit_terminal'),
+            ('model', {'class': 'ConfigurationError', 'detail': 'expected_model_not_offered:'}, {}, False, 'pre_submit_terminal'),
+            ('credits', {'class': 'InsufficientCreditsError'}, {}, False, 'credits_exhausted'),
+            ('auth', {'class': 'AuthExpiredError'}, {}, False, 'auth_required'),
+            ('retryable', {'class': 'SomeNamedError', 'retryable': True}, {}, False, 'pre_submit_transient'),
+        ):
+            with self.subTest(name=name):
+                marker.unlink(missing_ok=True)
+                if marked:
+                    self.image_marker()
+                stdout = 'not JSON' if error is None else json.dumps({'status': 'fail', 'error': error, **extra})
+                with patch('flow_media_client.run_bounded', return_value=Mock(returncode=1, stdout=stdout)), \
+                        patch.object(FlowMediaClient, '_notify_transition') as notify:
+                    with self.assertRaises(FlowCommandError) as caught:
+                        FlowMediaClient._run_json(command, 60, marker)
+                self.assertEqual(caught.exception.category, expected)
+                self.assertEqual(FlowMediaClient._read_diagnostics(diagnostics)['last_cli_error']['incident'], '')
+                if name == 'model':
+                    self.assertEqual(notify.call_args.args[1], 'FLOW_IMAGE_MODEL_CHANGED')
+                else:
+                    notify.assert_not_called()
+
+    def test_unknown_cli_incident_only_records_safe_reference(self):
+        marker = self.root / 'flow_image_attempt_1.submit'
+        diagnostics = self.root / 'flow_image_diagnostics.json'
+        with patch.dict(os.environ, {'GFLOW_CLI_HOME': str(self.root)}):
+            for reference, expected in (
+                ({'path': str(self.root / 'incidents/2026-12-05/incident-1')}, 'incidents/2026-12-05/incident-1'),
+                ({'id': 'incident-1'}, 'incident-1'),
+                ({'path': '../../etc/passwd'}, ''),
+                ({'path': 'https://example.invalid/value'}, ''),
+                ({'path': str(self.root / 'other/incident-1')}, ''),
+            ):
+                with self.subTest(reference=reference):
+                    stdout = json.dumps({'status': 'fail', 'error': {'class': 'UnexpectedError', 'incident': reference}})
+                    with patch('flow_media_client.run_bounded', return_value=Mock(returncode=1, stdout=stdout)):
+                        with self.assertRaises(FlowCommandError):
+                            FlowMediaClient._run_json(['gflow', 'image', 't2i', 'x', '--json'], 60, marker)
+                    self.assertEqual(FlowMediaClient._read_diagnostics(diagnostics)['last_cli_error']['incident'], expected)
+
+    def test_popup_then_unknown_then_success_replays_december_fifth(self):
+        self.freeze()
+        target = self.root / 'generated_art.png'
+        diagnostics = self.root / 'flow_image_diagnostics.json'
+        unknown = FlowCommandError('image', 'pre_submit_unknown', error_class='UnexpectedError',
+                                   submission_state='not_attempted',
+                                   detail='Traceback https://example.invalid/secret prolonged private prompt text')
+        outcomes = iter((self.ui_block(), unknown, None))
+
+        def generate(request, output, recovered=None):
+            outcome = next(outcomes)
+            if outcome:
+                if outcome is unknown:
+                    FlowMediaClient._write_diagnostics(diagnostics, {'last_cli_error': {'incident': 'incidents/day/incident-1'}})
+                raise outcome
+            return self.save_image(request, output)
+
+        with patch.object(FlowMediaClient, '_generate_image', side_effect=generate) as flow, \
+                patch('flow_media_client.GoogleImageClient') as api, \
+                patch('notifier.safe_notify_status', return_value=True) as notice:
+            for _ in range(2):
+                with self.assertRaises(FlowCommandError):
+                    FlowMediaClient().generate_image({}, target)
+            saved = FlowMediaClient._read_diagnostics(diagnostics)
+            self.assertIsNone(saved.get('failure'))  # Reservations already clear the field to null.
+            self.assertNotIn('api_reserved', saved)
+            self.assertEqual(saved['last_unknown_error']['incident'], 'incidents/day/incident-1')
+            self.assertEqual(FlowMediaClient().generate_image({}, target), target)
+        self.assertEqual(flow.call_count, 3)
+        self.assertEqual(len(FlowMediaClient._read_diagnostics(diagnostics)['attempts']), 1)
+        self.assertTrue(target.is_file())
+        api.assert_not_called()
+        self.assertEqual([call.args[1] for call in notice.call_args_list], [
+            'FLOW_IMAGE_UI_BLOCKED', 'FLOW_IMAGE_UNKNOWN_ERROR',
+            'FLOW_IMAGE_UI_BLOCK_CLEARED', 'FLOW_IMAGE_UNKNOWN_ERROR_CLEARED'])
+        self.assertEqual(notice.call_args_list[1].args[2], 'Flow image: UnexpectedError (incident incident-1)')
+        for sent in notice.call_args_list:
+            for private in ('Traceback', 'https://', 'prolonged private prompt text'):
+                self.assertNotIn(private, sent.args[2])
+
+    def test_unknown_image_errors_defer_every_slot_and_leave_rescue_eligible(self):
+        self.freeze()
+        diagnostic = self.root / 'flow_image_diagnostics.json'
+        unknown = FlowCommandError('image', 'pre_submit_unknown')
+        with patch.object(FlowMediaClient, '_generate_image', side_effect=unknown) as flow, \
+                patch('flow_media_client.GoogleImageClient') as api, \
+                patch('notifier.safe_notify_status', return_value=True) as notice:
+            for hour, minute in ((10, 0), (10, 30), (11, 0), (11, 30), (12, 0)):
+                with patch('utils.get_pipeline_now', return_value=datetime(2026, 12, 5, hour, minute)):
+                    with self.assertRaisesRegex(FlowCommandError, 'pre_submit_unknown'):
+                        FlowMediaClient().generate_image({}, self.root / 'generated_art.png')
+                self.assertNotIn('api_reserved', FlowMediaClient._read_diagnostics(diagnostic))
+        self.assertEqual(flow.call_count, 5)
+        api.assert_not_called()
+        notice.assert_called_once()
+        self.assertEqual(notice.call_args.args[1], 'FLOW_IMAGE_UNKNOWN_ERROR')
+        saved = FlowMediaClient._read_diagnostics(diagnostic)
+        self.assertEqual(saved.get('attempts', []), [])
+        self.assertEqual(saved['unknown_errors'], 5)
+        self.assertIsNone(saved['pending_attempt'])
+        self.assertFalse(FlowMediaClient().local_pair_available(self.root))
+
+    def test_unknown_video_error_defers_without_consuming_an_attempt(self):
+        self.freeze()
+        art = self.save_image({}, self.root / 'generated_art.png')
+        with patch.object(FlowMediaClient, '_generate_video', side_effect=FlowCommandError('video', 'pre_submit_unknown')) as flow, \
+                patch('flow_media_client.GoogleVideoClient') as api, \
+                patch('notifier.safe_notify_status', return_value=True) as notice:
+            with self.assertRaisesRegex(FlowCommandError, 'pre_submit_unknown'):
+                FlowMediaClient().generate_video('original', art, self.root / 'generated_video.mp4')
+        flow.assert_called_once()
+        api.assert_not_called()
+        self.assertEqual(notice.call_args.args[1], 'FLOW_VIDEO_UNKNOWN_ERROR')
+        saved = FlowMediaClient._read_diagnostics(self.root / 'flow_video_diagnostics.json')
+        self.assertEqual(saved.get('attempts', []), [])
+        self.assertEqual(saved['unknown_errors'], 1)
+        self.assertIsNone(saved['pending_attempt'])
+
     def test_emergency_rescue_survives_notification_exception(self):
         from pipeline import WHOOPPipeline, PipelineStageError
         pipeline = WHOOPPipeline.__new__(WHOOPPipeline)
