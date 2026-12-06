@@ -460,3 +460,172 @@ class GenericSubmissionErrorTests(unittest.TestCase):
                 with self.assertRaises(WireFormatError) as caught:
                     _raise_after_shadow_submission(RuntimeError('Response.body: protocol error reading response'))
         self.assertIn('protocol error reading response', str(caught.exception))
+
+
+@unittest.skipIf(MigratedComposer is None, 'Requires the shadow image runtime')
+class ImageAspectMenuTests(unittest.IsolatedAsyncioTestCase):
+    FIXTURE_PROMPT = 'fixture-not-sent'
+    aspect_items = (
+        '8:1 Wide banner', '4:1 Panoramic', '21:9 Cinematic', '16:9 Widescreen',
+        '3:2 Photo', '4:3 TV', '5:4 Print', '1:8 Skyscraper', '1:4 Tall banner',
+        '9:16 Stories', '2:3 Poster', '3:4 Portrait', '4:5 Social', '1:1 Profile',
+    )
+
+    async def asyncSetUp(self):
+        import shutil
+
+        from gflow_cli.api.image import Aspect, GenerateImageRequest, Model
+        from playwright.async_api import async_playwright
+
+        browser_path = shutil.which('google-chrome')
+        self.assertIsNotNone(browser_path)
+        playwright = await async_playwright().start()
+        self.addAsyncCleanup(playwright.stop)
+        browser = await playwright.chromium.launch(executable_path=browser_path)
+        self.addAsyncCleanup(browser.close)
+        self.page = await browser.new_page()
+        self.composer = MigratedComposer()
+        self.request = GenerateImageRequest(prompt=self.FIXTURE_PROMPT, aspect=Aspect.PORTRAIT_THREE_FOUR,
+                                            model=Model.NARWHAL)
+
+    async def fixture(self, *, aspect='9:16', dropdown=True, missing=False, opens=True, video=False):
+        import json
+
+        config = json.dumps({
+            'aspect': aspect, 'dropdown': dropdown, 'opens': opens, 'video': video,
+            'aspects': [item for item in self.aspect_items if not (missing and item.startswith('3:4 '))],
+            'models': (['Omni 1.2 Flash', 'Omni 1.1 Flash Leaving 7 Dec', 'Veo 3.1 - Lite'] if video
+                       else ['🍌 Nano Banana Pro', '🍌 Nano Banana 2 Lite', '🍌 Nano Banana 2.1']),
+        })
+        await self.page.set_content('''<button class="settings-trigger-button">Settings</button>
+        <div contenteditable="true"></div>
+        <div id="settings" class="cdk-overlay-pane" hidden></div>
+        <script>
+        const cfg = ''' + config + ''';
+        const pane = document.querySelector('#settings');
+        const icon = value => '<mat-icon>' + value + '</mat-icon>';
+        const trace = window.clicks = [];
+        const radio = (label, selected) =>
+          '<button class="mat-button-toggle-button mat-focus-indicator" role="radio" aria-checked="'
+          + selected + '">' + label + '</button>';
+        const group = (...items) => '<div role="radiogroup">' + items.join('') + '</div>';
+        const picker = (id, label, extra = '') =>
+          '<button id="' + id + '" class="mdc-button mat-mdc-button-base mat-mdc-menu-trigger '
+          + extra + '" aria-haspopup="menu">' + label + ' ' + icon('arrow_drop_down') + '</button>';
+        pane.innerHTML = group(radio(icon('image') + ' Image', !cfg.video),
+          radio(icon('videocam') + ' Video', cfg.video))
+          + (cfg.video ? group(radio(icon('crop_free') + ' Frames', true),
+                                  radio(icon('chrome_extension') + ' Ingredients', false)) : '')
+          + (cfg.video ? group(radio(icon('crop_16_9') + ' 16:9', false), radio(icon('crop_9_16') + ' 9:16', true))
+                       : cfg.dropdown ? picker('aspect', cfg.aspect, 'aspect-ratio-menu-trigger') : '')
+          + picker('model', cfg.video ? 'Veo 3.1 - Lite' : '🍌 Nano Banana Pro')
+          + (cfg.video ? group(radio('360p', false), radio('720p', true))
+                       : group(radio('Low', false), radio('Medium', false), radio('High', true)))
+          + (!cfg.video && !cfg.dropdown
+            ? group(radio(icon('crop_9_16') + ' 9:16', true), radio(icon('crop_portrait') + ' 3:4', false)) : '')
+          + group(radio('x1', false), radio('x2', true), radio('x3', false), radio('x4', false));
+        document.querySelector('.settings-trigger-button').onclick = () => { pane.hidden = false; };
+        pane.querySelectorAll('[role=radio]').forEach(r => r.onclick = () => {
+          trace.push(r.innerText.trim());
+          r.parentElement.querySelectorAll('[role=radio]').forEach(b => b.setAttribute('aria-checked', b === r));
+        });
+        const menu = (trigger, role, labels) => {
+          trace.push(trigger.id);
+          if (trigger.id === 'model' && !cfg.opens) return;
+          const overlay = document.createElement('div');
+          overlay.className = 'cdk-overlay-pane';
+          labels.forEach(label => {
+            const item = document.createElement('button');
+            item.setAttribute('role', role);
+            item.textContent = label;
+            item.onclick = () => {
+              trace.push(label);
+              trigger.innerHTML = (role === 'menuitemradio' ? label.split(' ')[0] : label)
+                + ' ' + icon('arrow_drop_down');
+              overlay.remove();
+            };
+            overlay.append(item);
+          });
+          document.body.append(overlay);
+        };
+        const aspect = document.querySelector('#aspect');
+        if (aspect) aspect.onclick = () => menu(aspect, 'menuitemradio', cfg.aspects);
+        const model = document.querySelector('#model');
+        model.onclick = () => menu(model, 'menuitem', cfg.models);
+        document.addEventListener('keydown', event => {
+          if (event.key !== 'Escape') return;
+          trace.push('Escape');
+          const menuOverlay = document.querySelector('.cdk-overlay-pane:not(#settings)');
+          if (menuOverlay) menuOverlay.remove();
+          else pane.hidden = true;
+        });
+        </script>''')
+
+    async def clicks(self):
+        return await self.page.evaluate('window.clicks')
+
+    async def test_measured_dropdown_selects_model_aspect_and_count(self):
+        await self.fixture()
+        self.assertEqual(await self.page.locator('#settings button').nth(2).get_attribute('id'), 'aspect')
+        self.assertEqual(await self.page.locator('#settings button').nth(3).get_attribute('id'), 'model')
+        await self.composer.apply_image_settings(self.page, self.request)
+        self.assertEqual(await self.page.locator('[contenteditable=true]').text_content(), '')
+        self.assertEqual((await self.clicks())[:5], ['model', '🍌 Nano Banana 2.1', 'aspect', '3:4 Portrait', 'x1'])
+        self.assertIn('3:4', await self.page.locator('#aspect').text_content())
+        radio = self.page.locator('[role=radio]').filter(has_text='x1')
+        self.assertEqual(await radio.get_attribute('aria-checked'), 'true')
+
+    async def test_dropdown_already_selected_does_not_click(self):
+        await self.fixture(aspect='3:4')
+        await self.composer.apply_image_settings(self.page, self.request)
+        self.assertNotIn('aspect', await self.clicks())
+
+    async def test_old_cohort_uses_portrait_radio(self):
+        await self.fixture(dropdown=False)
+        await self.composer.apply_image_settings(self.page, self.request)
+        self.assertEqual((await self.clicks())[0], 'model')
+        radio = self.page.locator('[role=radio]').filter(has_text='crop_portrait')
+        self.assertEqual(await radio.get_attribute('aria-checked'), 'true')
+
+    async def test_missing_portrait_refuses_and_escapes_without_selecting(self):
+        from gflow_cli.exceptions import UiSelectorDriftError
+
+        await self.fixture(missing=True)
+        with self.assertRaisesRegex(UiSelectorDriftError, 'matched 0 entries; offered:'):
+            await self.composer.apply_image_settings(self.page, self.request)
+        self.assertEqual((await self.clicks())[2:], ['aspect', 'Escape', 'Escape'])
+        self.assertIn('9:16', await self.page.locator('#aspect').text_content())
+
+    async def test_model_menu_timeout_has_named_error(self):
+        from gflow_cli.exceptions import UiSelectorDriftError
+
+        await self.fixture(opens=False)
+        with self.assertRaisesRegex(UiSelectorDriftError, 'image model menu .* did not open'):
+            await self.composer.apply_image_settings(self.page, self.request)
+
+    def test_match_only_whole_aspect_token(self):
+        from gflow_cli.api.transports.migrated_composer import aspect_token_pattern
+
+        square = aspect_token_pattern('1:1')
+        self.assertIsNone(square.search('21:1'))
+        self.assertIsNone(square.search('1:16'))
+        portrait = aspect_token_pattern('3:4')
+        self.assertEqual([item for item in self.aspect_items if portrait.search(item)], ['3:4 Portrait'])
+
+    async def test_close_pane_recognizes_menuitemradio_overlay(self):
+        await self.fixture()
+        await self.page.locator('.settings-trigger-button').click()
+        await self.page.locator('#aspect').click()
+        self.assertEqual(await self.composer._blocking_overlays(self.page).count(), 2)
+        await self.composer._close_pane(self.page, strict=True)
+        self.assertEqual(await self.composer._blocking_overlays(self.page).count(), 0)
+        self.assertEqual(await self.clicks(), ['aspect', 'Escape', 'Escape'])
+
+    async def test_video_model_picker_preserves_aspect_radios(self):
+        from gflow_cli.api.video import VideoModel
+
+        await self.fixture(video=True)
+        await self.page.locator('.settings-trigger-button').click()
+        await self.composer._select_model(self.page, self.page.locator('#settings'), VideoModel.OMNI_1_2_FLASH)
+        self.assertEqual(await self.clicks(), ['model', 'Omni 1.2 Flash'])
+        self.assertEqual(await self.page.get_by_role('radio', name='crop_9_16 9:16').get_attribute('aria-checked'), 'true')

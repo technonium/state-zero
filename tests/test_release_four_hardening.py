@@ -263,7 +263,7 @@ class ReleaseOneBoundaryTests(unittest.TestCase):
         self.assertNotIn('state_zero_models',patches)
         self.assertNotIn('state_zero_models',inspect.getsource(m))
 
-    def test_distinct_model_absence_alert_preserves_failure_category(self):
+    def test_distinct_model_absence_alert_defers_without_consuming_attempt(self):
         for stage in ('image','video'):
             marker=self.root/f'flow_{stage}_attempt_1.submit'
             result=SimpleNamespace(returncode=11,stdout=json.dumps({'error':{'class':'ConfigurationError','detail':'expected_model_not_offered: test'}}))
@@ -272,7 +272,7 @@ class ReleaseOneBoundaryTests(unittest.TestCase):
                     patch.object(FlowMediaClient,'_notify_transition') as send:
                 with self.assertRaises(FlowCommandError) as exc:
                     FlowMediaClient._run_json(['gflow',stage],10,marker)
-            self.assertEqual(exc.exception.category,'pre_submit_terminal')
+            self.assertEqual(exc.exception.category,'pre_submit_unknown')
             self.assertFalse(marker.exists())
             self.assertIn('Flow model changed (',send.call_args.args[2])
             result.stdout=json.dumps({'error':{'class':'ConfigurationError','detail':'menu unreadable'}})

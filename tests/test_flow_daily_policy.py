@@ -921,7 +921,7 @@ class DailyFlowPolicyTests(unittest.TestCase):
         self.assertEqual(cli_error('migrated host: .settings-trigger-button did not accept a click within 5000 ms '
                                    '— it is covered by div.cdk-overlay-backdrop.cdk-overlay-backdrop-showing (host=migrated)'),
                          'pre_submit_ui_blocked')
-        self.assertEqual(cli_error('migrated host: .settings-trigger-button not found'), 'pre_submit_terminal')
+        self.assertEqual(cli_error('migrated host: .settings-trigger-button not found'), 'pre_submit_unknown')
 
     def test_unknown_cli_error_classification_preserves_submission_and_named_failures(self):
         marker = self.root / 'flow_image_attempt_1.submit'
@@ -932,8 +932,9 @@ class DailyFlowPolicyTests(unittest.TestCase):
             ('no JSON', None, {}, False, 'pre_submit_unknown'),
             ('marked', {'class': 'UnexpectedError'}, {}, True, 'post_submit_error'),
             ('media ID', {'class': 'UnexpectedError'}, {'media_id': 'media'}, False, 'post_submit_error'),
-            ('selector', {'class': 'UiSelectorDriftError', 'detail': 'settings not found'}, {}, False, 'pre_submit_terminal'),
-            ('model', {'class': 'ConfigurationError', 'detail': 'expected_model_not_offered:'}, {}, False, 'pre_submit_terminal'),
+            ('selector', {'class': 'UiSelectorDriftError', 'detail': 'settings not found'}, {}, False, 'pre_submit_unknown'),
+            ('selector after click', {'class': 'UiSelectorDriftError'}, {}, True, 'post_submit_error'),
+            ('model', {'class': 'ConfigurationError', 'detail': 'expected_model_not_offered:'}, {}, False, 'pre_submit_unknown'),
             ('credits', {'class': 'InsufficientCreditsError'}, {}, False, 'credits_exhausted'),
             ('auth', {'class': 'AuthExpiredError'}, {}, False, 'auth_required'),
             ('retryable', {'class': 'SomeNamedError', 'retryable': True}, {}, False, 'pre_submit_transient'),
@@ -1033,6 +1034,37 @@ class DailyFlowPolicyTests(unittest.TestCase):
         self.assertEqual(saved['unknown_errors'], 5)
         self.assertIsNone(saved['pending_attempt'])
         self.assertFalse(FlowMediaClient().local_pair_available(self.root))
+
+    def test_pre_submit_drift_all_morning_still_allows_final_slot_api_image(self):
+        self.freeze()
+        target = self.root / 'generated_art.png'
+        diagnostics = self.root / 'flow_image_diagnostics.json'
+        payload = json.dumps({'status': 'fail', 'error': {
+            'class': 'UiSelectorDriftError', 'detail': 'image aspect menu did not open'}})
+
+        def save_api_result(request, output):
+            self.assertIs(FlowMediaClient._read_diagnostics(diagnostics)['api_reserved'], True)
+            self.save_image(request, output)
+
+        with patch('flow_media_client.run_bounded', return_value=Mock(returncode=1, stdout=payload)) as flow, \
+                patch('flow_media_client.GoogleImageClient') as api, \
+                patch('notifier.safe_notify_status', return_value=True):
+            api.return_value.generate_from_json.side_effect = save_api_result
+            for hour in (10, 11, 12):
+                for minute in (0, 30):
+                    with patch('utils.get_pipeline_now', return_value=datetime(2026, 12, 7, hour, minute)):
+                        with self.assertRaisesRegex(FlowCommandError, 'pre_submit_unknown'):
+                            FlowMediaClient().generate_image({}, target)
+                    api.assert_not_called()
+            with patch('utils.get_pipeline_now', return_value=datetime(2026, 12, 7, 13)), \
+                    patch.object(FlowMediaClient, '_generation_seconds', return_value=1800):
+                self.assertEqual(FlowMediaClient().generate_image({}, target), target)
+        self.assertEqual(flow.call_count, 6)
+        api.return_value.generate_from_json.assert_called_once()
+        saved = FlowMediaClient._read_diagnostics(diagnostics)
+        self.assertEqual(saved.get('attempts', []), [])
+        self.assertEqual(saved['unknown_errors'], 6)
+        self.assertEqual(saved['provider'], 'google_api')
 
     def test_unknown_video_error_defers_without_consuming_an_attempt(self):
         self.freeze()

@@ -993,8 +993,9 @@ class FlowMediaClient:
                 except (ValueError, OSError):
                     pass
             detail = str(error.get("detail") or "")
-            if (error_class == 'ConfigurationError' and not clicked
-                    and detail.startswith('expected_model_not_offered:')):
+            model_not_offered = (error_class == 'ConfigurationError' and not clicked
+                                 and detail.startswith('expected_model_not_offered:'))
+            if model_not_offered:
                 expected = FLOW_IMAGE_LABEL if command[1] == 'image' else FLOW_VIDEO_LABEL
                 if marker is not None:
                     client._notify_transition(marker.with_name(f'flow_{command[1]}_diagnostics.json'),
@@ -1036,7 +1037,8 @@ class FlowMediaClient:
                 category = 'pre_submit_ui_blocked'
             elif clicked:
                 category = "post_submit_error"
-            elif error_class in {'UnexpectedError', ''} and submission_state == 'not_attempted':
+            elif (submission_state == 'not_attempted'
+                  and (error_class in {'UnexpectedError', '', 'UiSelectorDriftError'} or model_not_offered)):
                 # The child did not mark a click, so defer without consuming an attempt.
                 category = 'pre_submit_unknown'
             elif bool(error.get("retryable")):

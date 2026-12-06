@@ -1,0 +1,152 @@
+diff --git a/src/gflow_cli/api/transports/migrated_composer.py b/src/gflow_cli/api/transports/migrated_composer.py
+index 0f6e074..1e99fd8 100644
+--- a/src/gflow_cli/api/transports/migrated_composer.py
++++ b/src/gflow_cli/api/transports/migrated_composer.py
+@@ -113,6 +113,8 @@ PANE_CLOSE_ESCAPES = 2
+ RADIOGROUP = "[role='radiogroup']"
+ RADIO = "[role='radio']"
+ MENU_ITEM = "[role='menuitem']"
++MENU_ITEM_RADIO = "[role='menuitemradio']"
++IMAGE_ASPECT_MENU_TRIGGER = ".aspect-ratio-menu-trigger"
+ COMPOSER = "[contenteditable='true']"
+ #: Named contract for the migrated Angular settings surface. Diagnostics include this
+ #: value so a future Flow DOM variant gets a new contract instead of a fuzzy fallback.
+@@ -449,6 +451,19 @@ IMAGE_ASPECT_LIGATURE: dict[ImageAspect, str] = {
+     ImageAspect.PORTRAIT_THREE_FOUR: "crop_portrait",
+ }
+ 
++IMAGE_ASPECT_TOKEN: dict[ImageAspect, str] = {
++    ImageAspect.LANDSCAPE: "16:9",
++    ImageAspect.PORTRAIT: "9:16",
++    ImageAspect.SQUARE: "1:1",
++    ImageAspect.LANDSCAPE_FOUR_THREE: "4:3",
++    ImageAspect.PORTRAIT_THREE_FOUR: "3:4",
++}
++
++
++def aspect_token_pattern(token: str) -> re.Pattern[str]:
++    return re.compile(rf"(?<![\d:]){re.escape(token)}(?![\d:])")
++
++
+ #: The aspects actually enumerated in that radiogroup. Four on 2026-09-08
+ #: (docs/superpowers/spikes/2026-09-08-migrated-image-submit-wire.md); five on
+ #: 2026-09-17, when ``crop_portrait`` (3:4) appeared between ``crop_square`` and
+@@ -1604,12 +1619,7 @@ class MigratedComposer:
+         try:
+             await self._select(page, pane, axis="mode", lig="image")
+             await self._select_image_model(page, pane, request.model)
+-            await self._select(
+-                page,
+-                pane,
+-                axis="aspect",
+-                lig=IMAGE_ASPECT_LIGATURE[request.aspect],
+-            )
++            await self._select_image_aspect(page, pane, request.aspect)
+             await self._select(page, pane, axis="count", text=f"x{request.count}")
+             log.info(
+                 "migrated.image_settings_applied",
+@@ -1714,7 +1724,7 @@ class MigratedComposer:
+         which cover the composer or answer to Escape. An unrelated toast visible at the
+         wrong moment would otherwise burn both escapes and abort a run that was fine.
+         """
+-        return page.locator(VISIBLE_OVERLAY).filter(has=page.locator(f"{RADIOGROUP}, {MENU_ITEM}"))
++        return page.locator(VISIBLE_OVERLAY).filter(has=page.locator(f"{RADIOGROUP}, {MENU_ITEM}, {MENU_ITEM_RADIO}"))
+ 
+     async def _close_pane(self, page: Page, *, strict: bool = True) -> None:
+         """Dismiss every visible settings/menu overlay, and verify that none is left.
+@@ -1950,7 +1960,11 @@ class MigratedComposer:
+                 ),
+                 remediation_hint="Pass --model with one of the offered names, or omit it.",
+             )
+-        button = pane.locator("button").filter(has=_ligature(page, "arrow_drop_down")).first
++        button = (
++            pane.locator(f"button:not({IMAGE_ASPECT_MENU_TRIGGER})")
++            .filter(has=_ligature(page, "arrow_drop_down"))
++            .first
++        )
+         try:
+             await button.wait_for(state="visible", timeout=4000)
+         except Exception:
+@@ -2008,6 +2022,42 @@ class MigratedComposer:
+         await items.nth(hits[0]).click(timeout=4000)
+         log.info("migrated.model_selected", model=offered[hits[0]], requested=model.value)
+ 
++    async def _select_image_aspect(self, page: Page, pane: Any, aspect: ImageAspect) -> None:
++        trigger = pane.locator(IMAGE_ASPECT_MENU_TRIGGER).first
++        if not await trigger.count():
++            await self._select(page, pane, axis="aspect", lig=IMAGE_ASPECT_LIGATURE[aspect])
++            return
++        token = IMAGE_ASPECT_TOKEN[aspect]
++        pattern = aspect_token_pattern(token)
++        if pattern.search(await trigger.text_content() or ""):
++            log.info("migrated.image_aspect_already_selected", aspect=token)
++            return
++        await self._click(page, trigger, named="image aspect menu", timeout=4000)
++        items = page.locator(f"{MENU_ITEM_RADIO}:visible")
++        try:
++            await items.first.wait_for(state="visible", timeout=5000)
++        except PlaywrightTimeoutError as e:
++            raise UiSelectorDriftError(
++                detail=f"migrated host: image aspect menu ({MENU_ITEM_RADIO}) did not open (host=migrated)",
++            ) from e
++        offered = [text.strip() for text in await items.all_inner_texts()]
++        hits = [index for index, text in enumerate(offered) if pattern.search(text)]
++        if len(hits) != 1:
++            await page.keyboard.press("Escape")
++            raise UiSelectorDriftError(
++                detail=f"migrated host: image aspect {token!r} matched {len(hits)} entries; "
++                f"offered: {', '.join(offered)} (host=migrated)",
++            )
++        await self._click(page, items.nth(hits[0]), named="image aspect option", timeout=4000)
++        deadline = time.monotonic() + 2
++        while time.monotonic() < deadline:
++            if pattern.search(await trigger.text_content() or ""):
++                return
++            await asyncio.sleep(0.1)
++        raise UiSelectorDriftError(
++            detail=f"migrated host: image aspect {token!r} did not become selected (host=migrated)",
++        )
++
+     async def _select_image_model(self, page: Page, pane: Any, model: ImageModel) -> None:
+         matcher = IMAGE_MODEL_MENU_MATCHERS.get(model)
+         if matcher is None:
+@@ -2021,7 +2071,11 @@ class MigratedComposer:
+                     "helps if Flow still serves you labs."
+                 ),
+             )
+-        button = pane.locator("button").filter(has=_ligature(page, "arrow_drop_down")).first
++        button = (
++            pane.locator(f"button:not({IMAGE_ASPECT_MENU_TRIGGER})")
++            .filter(has=_ligature(page, "arrow_drop_down"))
++            .first
++        )
+         try:
+             await button.wait_for(state="visible", timeout=4000)
+         except Exception:
+@@ -2034,9 +2088,15 @@ class MigratedComposer:
+             self._shadow_image_model_label = current
+             log.info("migrated.image_model_already_selected", model=current, requested=model.value)
+             return
+-        await button.click(timeout=4000)
++        await self._click(page, button, named="image model picker", timeout=4000)
+         items = page.locator(MENU_ITEM)
+-        await items.first.wait_for(state="visible", timeout=5000)
++        try:
++            await items.first.wait_for(state="visible", timeout=5000)
++        except PlaywrightTimeoutError as e:
++            raise UiSelectorDriftError(
++                detail=f"migrated host: image model menu ({MENU_ITEM}) did not open after "
++                f"clicking the picker showing {current!r} (host=migrated)",
++            ) from e
+         offered = [text.strip() for text in await items.all_text_contents()]
+         hits = [index for index, text in enumerate(offered) if matcher.matches(text)]
+         if len(hits) != 1:
+@@ -2049,7 +2109,7 @@ class MigratedComposer:
+                 ),
+                 remediation_hint="Choose one offered image model or omit --model.",
+             )
+-        await items.nth(hits[0]).click(timeout=4000)
++        await self._click(page, items.nth(hits[0]), named="image model option", timeout=4000)
+         deadline = time.monotonic() + 5
+         while time.monotonic() < deadline:
+             current = (await button.text_content() or "").strip()
