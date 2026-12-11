@@ -95,6 +95,51 @@ class DailyFlowPolicyTests(unittest.TestCase):
         with Image.open(BytesIO(encoded)) as frame:
             self.assertEqual(frame.size, (1080, 1920))
 
+    def test_frozen_flow_inputs_include_effective_image_model(self):
+        self.freeze()
+        saved = json.loads((self.root / 'flow_inputs.json').read_text())
+        self.assertEqual(saved['settings']['FLOW_IMAGE_MODEL'], 'nano2')
+        with patch.dict(os.environ, {'FLOW_IMAGE_MODEL': 'nano2'}):
+            self.assertTrue(FlowMediaClient.validate_inputs(self.root))
+        with patch.dict(os.environ, {'FLOW_IMAGE_MODEL': 'nano3'}):
+            with self.assertRaisesRegex(FlowCommandError, 'request_identity_unverified'):
+                FlowMediaClient.validate_inputs(self.root)
+
+    def test_nb3_settings_drift_alerts_once_without_blocking_recovery(self):
+        client = FlowMediaClient()
+        target = self.root / 'generated_art.png'
+        raw = self.root / 'flow_art_attempt_1.png'
+        self.save_image({}, raw)
+        model = 'BELUGA_THINKING_MED'
+        notices = []
+
+        def notice(day, status, message):
+            notices.append(status)
+            return True
+
+        def submit(command, timeout, marker):
+            marker.write_text(json.dumps({'state': 'forwarded', 'actual_model': model,
+                                          'expected_model': model, 'selected_model': 'Nano Banana 3',
+                                          'resolution_actual': 1, 'thinking_actual': 3}))
+            marker.with_suffix('.context.json').write_text('{}')
+            raise FlowCommandError('image', 'post_submit_error', submission_state='forwarded')
+
+        payload = {'count': 1, 'model': model, 'images': [
+            {'media_name': 'exact', 'local_path': str(raw), 'model_name_type': model}]}
+        with patch.multiple('flow_media_client', FLOW_IMAGE_ALIAS='nano3', FLOW_IMAGE_LABEL='Nano Banana 3',
+                            FLOW_IMAGE_ENUM=model, FLOW_IMAGE_WIRE=model), \
+                patch.dict(os.environ, {'FLOW_IMAGE_MODEL': 'nano3'}), \
+                patch.object(client, '_run_json', side_effect=submit) as generation, \
+                patch.object(client, '_readback_media', return_value=payload), \
+                patch('notifier.safe_notify_status', side_effect=notice), \
+                patch('flow_media_client.GoogleImageClient') as api:
+            self.freeze()
+            self.assertEqual(client.generate_image({}, target), target)
+            self.assertEqual(client.generate_image({}, target), target)
+        generation.assert_called_once()
+        api.assert_not_called()
+        self.assertEqual(notices.count('FLOW_IMAGE_NB3_SETTINGS_DRIFT'), 1)
+
     def test_corrupt_image_recovers_exact_original_without_another_submission(self):
         self.freeze()
         client = FlowMediaClient()
@@ -885,6 +930,58 @@ class DailyFlowPolicyTests(unittest.TestCase):
         self.assertEqual(saved['fallback_reason'], 'blocked_before_submission')
         self.assertEqual(saved['notification_events']['FLOW_IMAGE_SETTINGS_BLOCKED']['channel'], 'telegram')
         self.assertEqual(sum(call.args[1] == 'FLOW_IMAGE_SETTINGS_BLOCKED' for call in notice.call_args_list), 1)
+
+    def test_exact_recovery_settings_mismatch_defers_once_until_13(self):
+        self.freeze()
+        client = FlowMediaClient()
+        target = self.root / 'generated_art.png'
+        now = [datetime(2026, 10, 23, 10)]
+
+        def submit(*args):
+            self.image_marker()
+            raise FlowCommandError('image', 'post_submit_error', submission_state='forwarded')
+
+        worker = {'status': 'image_settings_mismatch', 'error_class': 'ReadbackImageSettingsMismatch',
+                  'worker': {'processes': {'cleanup_verified': True}}}
+        with patch.object(client, '_generate_image', side_effect=submit) as flow, \
+                patch.object(client, '_recovery_command', return_value=(3, worker)) as recovery, \
+                patch('utils.get_pipeline_now', side_effect=lambda: now[0]), \
+                patch('flow_media_client.GoogleImageClient') as api, \
+                patch('notifier.safe_notify_status', return_value=True) as notice:
+            for now[0] in (datetime(2026, 10, 23, 10), datetime(2026, 10, 23, 12, 30)):
+                with self.assertRaisesRegex(FlowCommandError, 'awaiting_final_slot'):
+                    client.generate_image({}, target)
+                api.assert_not_called()
+            now[0] = datetime(2026, 10, 23, 13)
+            api.return_value.generate_from_json.side_effect = self.save_image
+            self.assertEqual(client.generate_image({}, target), target)
+        flow.assert_called_once()
+        recovery.assert_called_once()
+        api.return_value.generate_from_json.assert_called_once()
+        saved = client._read_diagnostics(self.root / 'flow_image_diagnostics.json')
+        self.assertEqual(saved['fallback_reason'], 'recovered_image_settings_mismatch')
+        self.assertEqual(sum(c.args[1] == 'FLOW_IMAGE_READBACK_SETTINGS_MISMATCH' for c in notice.call_args_list), 1)
+
+    def test_real_recovery_identity_conflict_is_still_terminal_at_13(self):
+        self.freeze()
+        client = FlowMediaClient()
+        target = self.root / 'generated_art.png'
+
+        def submit(*args):
+            self.image_marker()
+            raise FlowCommandError('image', 'post_submit_error', submission_state='forwarded')
+
+        worker = {'status': 'identity_unverified', 'error_class': 'ReadbackIdentityError'}
+        with patch.object(client, '_generate_image', side_effect=submit) as flow, \
+                patch.object(client, '_recovery_command', return_value=(3, worker)), \
+                patch('utils.get_pipeline_now', return_value=datetime(2026, 10, 23, 13)), \
+                patch('flow_media_client.GoogleImageClient') as api, \
+                patch('notifier.safe_notify_status') as notice:
+            with self.assertRaisesRegex(FlowCommandError, 'request_identity_unverified'):
+                client.generate_image({}, target)
+        flow.assert_called_once()
+        api.assert_not_called()
+        notice.assert_not_called()
 
     def test_video_guard_block_defers_and_reuses_flow_image_for_api(self):
         from flow_readback import identity_hash

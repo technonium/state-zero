@@ -62,9 +62,10 @@ def main():
                 context_file=args.context,deadline=args.deadline,request_hash=args.request_hash,
                 workflow_id=args.workflow,mode=args.mode,record=args.record,result_stream=result_stream))
     except (ValueError, KeyError, TypeError) as exc:
-        from flow_readback import ReadbackUnavailable, ReadbackIdentityError, ReadbackUnsupported
+        from flow_readback import ReadbackUnavailable, ReadbackIdentityError, ReadbackImageSettingsMismatch, ReadbackUnsupported
         print(json.dumps({'status': 'identity_unverified' if isinstance(exc, ReadbackIdentityError)
                           or not isinstance(exc, ReadbackUnavailable) else
+                          'image_settings_mismatch' if isinstance(exc, ReadbackImageSettingsMismatch) else
                           'recovery_unsupported' if isinstance(exc, ReadbackUnsupported) else 'recovery_unavailable',
                           'error_class': type(exc).__name__}))
         return 3

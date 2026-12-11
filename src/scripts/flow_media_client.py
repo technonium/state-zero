@@ -58,7 +58,7 @@ class FlowMediaClient:
     def _input_settings() -> dict:
         return {name: os.getenv(name, default) for name, default in (
             ('GFLOW_PROFILE', 'shadow'), ('FLOW_PREFLIGHT_PROJECT_ID', ''),
-            ('FLOW_IMAGE_UPSCALE_2K', 'false'),
+            ('FLOW_IMAGE_UPSCALE_2K', 'false'), ('FLOW_IMAGE_MODEL', 'nano2'),
             ('GOOGLE_IMAGE_MODEL', GOOGLE_IMAGE_MODEL),
             ('GOOGLE_VIDEO_MODEL', GOOGLE_VIDEO_MODEL))}
 
@@ -137,6 +137,26 @@ class FlowMediaClient:
         if internal or safe_notify_status(get_pipeline_run_date_str(), status, message):
             events[status] = {'channel': 'log' if internal else 'telegram', 'at': time.time()}
             self._write_diagnostics(diagnostics, {'notification_events': events})
+
+    def _notify_nb3_settings_drift(self, diagnostics: Path, number: int) -> None:
+        if FLOW_IMAGE_ALIAS != 'nano3':
+            return
+        try:
+            marker = diagnostics.with_name(f'flow_image_attempt_{number}.submit')
+            evidence = json.loads(marker.read_text())
+            if (evidence.get('state') != 'forwarded' or evidence.get('expected_model') != FLOW_IMAGE_ENUM
+                    or evidence.get('actual_model') != FLOW_IMAGE_WIRE
+                    or evidence.get('selected_model') != FLOW_IMAGE_LABEL):
+                return
+            resolution = evidence.get('resolution_actual')
+            thinking = evidence.get('thinking_actual')
+            if resolution != 2 or thinking != 2:
+                self._notify_transition(diagnostics, 'FLOW_IMAGE_NB3_SETTINGS_DRIFT',
+                    f'Flow Nano Banana 3 settings differed (resolution: '
+                    f'{resolution if type(resolution) is int else "unverified"}, thinking: '
+                    f'{thinking if type(thinking) is int else "unverified"}). The run continues.')
+        except Exception:
+            pass  # A notice cannot change a submission or fail media processing.
 
     @staticmethod
     def _check_browser_ownership(diagnostics: Path, stage: str) -> None:
@@ -444,12 +464,16 @@ class FlowMediaClient:
                     raise error
                 generate(local)
                 return self._finish_daily(stage, output, diagnostics, 'flow')
-            if attempts and attempts[-1]['submission'] not in {'not_attempted', 'blocked_before_submission'}:
-                attempt = attempts[-1]
+            if stage == 'image' and last.get('submission') == 'forwarded':
+                self._notify_nb3_settings_drift(diagnostics, last['number'])
+            recovered_settings_differ = (stage == 'image' and last.get('submission') == 'forwarded'
+                                         and error and error.category == 'recovered_image_settings_mismatch')
+            if not recovered_settings_differ and attempts and last['submission'] not in {'not_attempted', 'blocked_before_submission'}:
+                attempt = last
                 try:
                     recovered = self._recover_pending(stage, diagnostics, attempt, output)
                 except FlowCommandError as exc:
-                    if exc.category != 'generation_failed' or not exc.retryable:
+                    if exc.category not in {'generation_failed', 'recovered_image_settings_mismatch'} or not exc.retryable:
                         raise
                     error = exc
                     failure = {k: getattr(exc, k) for k in ('category', 'error_class', 'media_id', 'retryable',
@@ -457,6 +481,8 @@ class FlowMediaClient:
                     attempt['failure'] = failure
                     self._save_attempt(diagnostics, attempt)
                     self._write_diagnostics(diagnostics, {'failure': failure, 'retrieval': {}})
+                    if exc.category == 'recovered_image_settings_mismatch':
+                        continue
                     recovered = None
                 if recovered:
                     try:
@@ -481,12 +507,12 @@ class FlowMediaClient:
             identified=bool(current.get('retrieval',{}).get('candidate'))
             last_sent_failure = (submitted[-1].get('failure') or {}) if submitted else {}
             confirmed_failure = last_sent_failure.get('category') == 'generation_failed' and last_sent_failure.get('retryable') is True
-            unresolved=bool(used and not identified and not confirmed_failure)
+            unresolved=bool(used and not identified and not confirmed_failure and not recovered_settings_differ)
             from utils import get_pipeline_now
             if stage == 'image' and unresolved and get_pipeline_now().hour < 12:
                 raise FlowCommandError(stage,'request_identity_unverified',
                     detail='Submitted result remains unresolved; retry read-only search next slot. Paid API is eligible from 12:00 IST.')
-            skip_flow = blocked or identified or unresolved or pre_submit >= 2 or error and error.category == 'credits_exhausted'
+            skip_flow = blocked or recovered_settings_differ or identified or unresolved or pre_submit >= 2 or error and error.category == 'credits_exhausted'
             if used < 2 and not skip_flow and self._generation_seconds() >= flow_timeout + flow_reserve:
                 number = max([a['number'] for a in attempts], default=0) + 1
                 attempt = {'number': number, 'reserved_at': time.time()}
@@ -496,7 +522,11 @@ class FlowMediaClient:
                     self._notify_transition(diagnostics, f'FLOW_{stage.upper()}_REPLACEMENT',
                                             f'Flow {stage}: using replacement submission 2 of 2 with saved inputs.')
                 try:
-                    generate(None)
+                    try:
+                        generate(None)
+                    finally:
+                        if stage == 'image':
+                            self._notify_nb3_settings_drift(diagnostics, number)
                     self._save_attempt(diagnostics, attempt)
                     if ui_blocks:
                         try:  # Prints the log line, then sends one Telegram notice.
@@ -561,6 +591,14 @@ class FlowMediaClient:
                 if stage == 'image' and not self._omni_final_slot():
                     raise FlowCommandError(stage, 'awaiting_final_slot', retryable=True,
                         detail='Flow refused mismatched settings before sending; paid API is eligible from 13:00 IST.')
+            if recovered_settings_differ:
+                outcome = ('Paid image fallback is eligible from 13:00 IST.' if fallback_enabled
+                           else 'Paid fallback is disabled.')
+                self._notify_transition(diagnostics, 'FLOW_IMAGE_READBACK_SETTINGS_MISMATCH',
+                    f'Flow image: the exact recovered image has different model or aspect settings. {outcome}')
+                if not self._omni_final_slot():
+                    raise FlowCommandError(stage, 'awaiting_final_slot', retryable=True,
+                        detail='The exact Flow image did not meet the required settings.')
             if stage == 'video' and not self._omni_final_slot():
                 raise FlowCommandError(stage, 'awaiting_final_slot', retryable=True,
                                        detail='Video not ready; Omni creation is eligible from 13:00 IST.')
@@ -772,6 +810,12 @@ class FlowMediaClient:
             if mode=='retrieve' and (code==0 or payload.get('status')=='downloaded') and payload.get('result'):
                 retrieval['reply']=payload['result']
                 self._write_diagnostics(diagnostic,{'retrieval':retrieval})
+            if (stage == 'image' and code == 3 and payload.get('status') == 'image_settings_mismatch'
+                    and payload.get('error_class') == 'ReadbackImageSettingsMismatch'):
+                if payload.get('worker', {}).get('processes', {}).get('cleanup_verified') is not True:
+                    raise FlowCommandError(stage, 'execution_busy', detail='Image recovery cleanup could not be verified.')
+                raise FlowCommandError(stage, 'recovered_image_settings_mismatch',
+                    detail='Recovered image settings differ', retryable=True, submission_state='forwarded')
             if payload.get('status') == 'identity_unverified':
                 raise FlowCommandError(stage, 'request_identity_unverified', detail=f'Saved {stage} readback evidence requires reconciliation.')
             if payload.get('status') == 'generation_failed':

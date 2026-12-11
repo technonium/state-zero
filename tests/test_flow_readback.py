@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src/scripts'))
-from flow_readback import (ReadbackUnavailable, bind_request, context_path, decode_listing,
+from flow_readback import (ReadbackIdentityError, ReadbackUnavailable, bind_request, context_path, decode_listing,
                            fingerprint, prepare_image, recover_upload, select_image, snapshot)
 
 PROJECT = '11111111-1111-4111-8111-111111111111'
@@ -57,7 +57,7 @@ class ReadbackTests(unittest.IsolatedAsyncioTestCase):
                              self.context())
 
     def test_nano3_measured_listing_requires_its_model_code(self):
-        from flow_readback import ReadbackIdentityError
+        from flow_readback import ReadbackIdentityError, ReadbackImageSettingsMismatch
 
         context = self.context() | {'model': 'BELUGA_THINKING_MED'}
         with patch.multiple('flow_readback', FLOW_IMAGE_WIRE='BELUGA_THINKING_MED',
@@ -66,17 +66,63 @@ class ReadbackTests(unittest.IsolatedAsyncioTestCase):
             image = select_image(measured, context)
             self.assertEqual((image.media_id, image.dimensions, context['candidate_count']),
                              (MEDIA, (1752, 2336), 1))
-            old_model = decode_listing(listing(model=36, fields=19, dimensions=(1752, 2336)), PROJECT)
-            with self.assertRaisesRegex(ReadbackIdentityError, 'Recovered image settings differ'):
-                select_image(old_model, context)
+            for model, aspect in ((36, 4), (38, 1)):
+                with self.subTest(model=model, aspect=aspect):
+                    wrong = decode_listing(listing(model=model, aspect=aspect, fields=19,
+                                                   dimensions=(1752, 2336)), PROJECT)
+                    with self.assertRaisesRegex(ReadbackImageSettingsMismatch, 'Recovered image settings differ'):
+                        select_image(wrong, context)
+                    with self.assertRaisesRegex(ReadbackIdentityError, 'Known image result conflicts'):
+                        select_image(wrong, context, media_id=WORKFLOW)
+                    candidate = {'result': {'images': [{'media_name': MEDIA, 'workflow_id': MEDIA}]},
+                                 'dimensions': [1752, 2336]}
+                    with self.assertRaisesRegex(ReadbackIdentityError, 'Completed candidate changed'):
+                        select_image(wrong, context, candidate=candidate)
+
+    def test_worker_distinguishes_exact_image_settings_mismatch(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from flow_readback import ReadbackIdentityError, ReadbackImageSettingsMismatch
+        from ops.flow_media_recover import main
+
+        args = ['recover', PROJECT, '--context', 'context.json', 'image.png', '1', 'identity', '--mode', 'search']
+        for error, status in ((ReadbackImageSettingsMismatch('Recovered image settings differ'), 'image_settings_mismatch'),
+                              (ReadbackIdentityError('Wrong media'), 'identity_unverified')):
+            with self.subTest(status=status), patch.object(sys, 'argv', args), \
+                    patch('ops.flow_media_recover.download_existing', new=AsyncMock(side_effect=error)), \
+                    redirect_stdout(StringIO()) as stream:
+                self.assertEqual(main(), 3)
+                self.assertEqual(json.loads(stream.getvalue())['status'], status)
 
     def test_ambiguous_results_do_not_choose_newest(self):
         payload = listing()
         second = listing(media='44444444-4444-4444-8444-444444444444')
         payload[2] += second[2]
         parsed = decode_listing(payload, PROJECT)
-        with self.assertRaises(ReadbackUnavailable):
+        with self.assertRaisesRegex(ReadbackUnavailable, 'ambiguous') as error:
             select_image(parsed, self.context())
+        self.assertIs(type(error.exception), ReadbackUnavailable)
+
+    def test_unreadable_settings_on_exact_match_are_settings_mismatches(self):
+        from flow_readback import ReadbackImageSettingsMismatch
+
+        for label, transform in (
+            ('short details', lambda row: row.pop()),
+            ('non-integer model', lambda row: row.__setitem__(8, '36')),
+            ('non-integer aspect', lambda row: row.__setitem__(14, 4.0)),
+        ):
+            with self.subTest(case=label):
+                payload = listing()
+                transform(payload[2][0][6][0])
+                parsed = decode_listing(payload, PROJECT)
+                with self.assertRaisesRegex(ReadbackImageSettingsMismatch, 'settings could not be read'):
+                    select_image(parsed, self.context())
+                with self.assertRaisesRegex(ReadbackIdentityError, 'Known image result conflicts'):
+                    select_image(parsed, self.context(), media_id=WORKFLOW)
+                candidate = {'result': {'images': [{'media_name': MEDIA, 'workflow_id': MEDIA}]},
+                             'dimensions': [768, 1024]}
+                with self.assertRaisesRegex(ReadbackIdentityError, 'Completed candidate changed'):
+                    select_image(parsed, self.context(), candidate=candidate)
 
     def test_partial_unknown_and_cross_project_listings_are_rejected(self):
         for change in ('cursor', 'project', 'duplicate', 'shape'):

@@ -29,13 +29,36 @@ settings. API video defaults to `gemini-omni-1.2-flash` (8 seconds, 720p, scaled
 locally to 1080p). Models can be configured through `GOOGLE_IMAGE_MODEL` and
 `GOOGLE_VIDEO_MODEL`. The Gemini prompt fallback uses `gemini-4-hydrogen`.
 
-Flow explicitly selects Nano Banana 2.1, 3:4 and one image. Its original image
-is retained; image upscaling is off by default. Flow video uses one portrait
+Flow defaults to Nano Banana 2.1, 3:4 and one image. Setting
+`FLOW_IMAGE_MODEL=nano3` selects Nano Banana 3 and requests 2K and Low thinking.
+The original image is retained. Image upscaling is off by default and skipped
+for Nano Banana 3. Flow video uses one portrait
 Omni 1.2 Flash start-frame generation: explicit 8 s, 720p, 9:16 and x1, with
 UI and wire checks before forwarding. Cut originals fail the attempt and cannot
 be accepted by later recovery. Provider upscale is off; validated originals scale
 locally to 1080p. Local scaling adds
 no source detail. Submission evidence prevents blind regeneration.
+
+### Oracle deploy notes
+
+The 11 December 2026 Nano Banana 3 switch sets `FLOW_IMAGE_MODEL=nano3` and
+`GOOGLE_IMAGE_MODEL=gemini-nano-banana-3` together in Dokploy's saved environment.
+The Flow value reaches the container through `env_file`. The tracked Compose
+file and the enabled Dokploy override use the same interpolation so the saved
+paid model takes precedence:
+
+```yaml
+GOOGLE_IMAGE_MODEL: ${GOOGLE_IMAGE_MODEL:-gemini-nano-banana-2.1}
+```
+
+Switch image models only outside 09:30–14:15 IST when the pipeline lock is
+free and there is no pending submission. The selected Flow model is frozen with
+the other generation inputs. To return both paths to Nano Banana 2.1, unset both
+saved variables and redeploy at that boundary.
+After a model change, check both effective values inside the live container and
+verify the source fingerprint and schedules. Use the unmasked saved environment
+through the authorized API when editing it in memory. A redacted management
+response cannot serve as the source for an environment save.
 
 ## Data, prompts and outputs
 

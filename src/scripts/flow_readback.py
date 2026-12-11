@@ -19,6 +19,10 @@ class ReadbackIdentityError(ReadbackUnavailable):
     pass
 
 
+class ReadbackImageSettingsMismatch(ReadbackUnavailable):
+    pass
+
+
 class ReadbackUnsupported(ReadbackUnavailable):
     pass
 
@@ -208,7 +212,7 @@ def bind_request(data, marker, payload, prompt):
     save(context_path(marker), data)
 
 
-def select_image(listing, data):
+def select_image(listing, data, *, media_id=None, candidate=None):
     if data.get('baseline') is None:
         raise ReadbackUnsupported('Baseline unavailable')
     if (data.get('version') != 1 or not isinstance(data.get('baseline'), list)
@@ -220,19 +224,28 @@ def select_image(listing, data):
     for image in listing['images']:
         if (image.media_id not in data['baseline'] and image.project_id == data['project_id']
                 and image.seed == data['seed'] and fingerprint(image.prompt) == data['prompt_hash']):
-            row = listing['media'][image.media_id]
-            details = row[6][0]
-            # Flow added trailing fields to new image records on 18 Nov 2026 (15 -> 19);
-            # model and aspect keep their positions, so those stay exact.
-            if len(details) < 15 or details[8] != FLOW_IMAGE_LISTING_CODE or details[14] != 4:
-                raise ReadbackIdentityError('Recovered image settings differ')
-            if min(image.dimensions) < 512 or abs(image.dimensions[0] / image.dimensions[1] - .75) > .015:
-                raise ReadbackUnavailable('Recovered image dimensions differ')
             matches.append(image)
     data['candidate_count'] = len(matches)
-    if len(matches) != 1:
-        raise ReadbackUnavailable('Exact image absent or ambiguous')
-    return matches[0]
+    if not matches:
+        raise ReadbackUnavailable('Exact image absent')
+    if len(matches) > 1:
+        raise ReadbackUnavailable('Exact image match is ambiguous')
+    image = matches[0]
+    if media_id and image.media_id != media_id:
+        raise ReadbackIdentityError('Known image result conflicts with exact match')
+    if candidate:
+        expected = candidate['result']['images'][0]
+        if (image.media_id != expected['media_name'] or image.workflow_id != expected['workflow_id']
+                or list(image.dimensions) != candidate['dimensions']):
+            raise ReadbackIdentityError('Completed candidate changed before retrieval')
+    details = listing['media'][image.media_id][6][0]
+    if len(details) < 15 or type(details[8]) is not int or type(details[14]) is not int:
+        raise ReadbackImageSettingsMismatch('Recovered image settings could not be read')
+    if details[8] != FLOW_IMAGE_LISTING_CODE or details[14] != 4:
+        raise ReadbackImageSettingsMismatch('Recovered image settings differ')
+    if min(image.dimensions) < 512 or abs(image.dimensions[0] / image.dimensions[1] - .75) > .015:
+        raise ReadbackUnavailable('Recovered image dimensions differ')
+    return image
 
 
 def note_response(data, **fields):
@@ -373,9 +386,7 @@ async def recover_candidate(client, context_file, data, deadline, output, mode, 
                     request={'count':1,'model':FLOW_VIDEO_RESULT,'mode':'i2v','aspect':'portrait'})
                 selected={'bytes':clip['bytes']}
             else:
-                image=select_image(listing,data)
-                if media_id and image.media_id!=media_id:
-                    raise ReadbackIdentityError('Known image result conflicts with exact match')
+                image=select_image(listing,data,media_id=media_id,candidate=candidate)
                 result=dict(request_hash=data['request_hash'],profile=data['profile'],project_id=data['project_id'],
                     count=1,model=FLOW_IMAGE_ENUM,images=[dict(media_name=image.media_id,workflow_id=image.workflow_id,
                     model_name_type=FLOW_IMAGE_WIRE,aspect_ratio='IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR')])
@@ -396,7 +407,7 @@ async def recover_candidate(client, context_file, data, deadline, output, mode, 
             recovery_phase('hash')
             result['sha256']=hashlib.sha256(output.read_bytes()).hexdigest()
             return result
-        except ReadbackIdentityError:
+        except (ReadbackIdentityError, ReadbackImageSettingsMismatch):
             raise
         except ReadbackUnavailable:
             if mode=='retrieve':

@@ -38,7 +38,7 @@ class DeploymentEnvHardeningTests(unittest.TestCase):
         self.assertEqual(settings['PIPELINE_POST_TO_INSTAGRAM'], '${PIPELINE_POST_TO_INSTAGRAM:-false}')
         self.assertEqual(settings['PIPELINE_MODE'], '${PIPELINE_MODE:-automatic}')
         self.assertEqual(settings['MEDIA_GENERATION_PROVIDER'], '${MEDIA_GENERATION_PROVIDER:-flow}')
-        self.assertEqual(settings['GOOGLE_IMAGE_MODEL'], 'gemini-nano-banana-2.1')
+        self.assertEqual(settings['GOOGLE_IMAGE_MODEL'], '${GOOGLE_IMAGE_MODEL:-gemini-nano-banana-2.1}')
         self.assertEqual(settings['FLOW_API_FALLBACK_ENABLED'], 'true')
         self.assertEqual({v['target'] for v in service['volumes']},
                          {'/opt/state-zero-private', '/srv/state-zero-media', '/opt/state-zero-flow-profile'})

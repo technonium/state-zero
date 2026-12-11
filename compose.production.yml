@@ -37,7 +37,7 @@ services:
       PORTFOLIO_MEDIA_ENABLED: "true"
       PIPELINE_TIMEZONE: Asia/Kolkata
       PIPELINE_TERMINAL_RESCUE_RUN: "false"
-      GOOGLE_IMAGE_MODEL: gemini-nano-banana-2.1
+      GOOGLE_IMAGE_MODEL: ${GOOGLE_IMAGE_MODEL:-gemini-nano-banana-2.1}
       VPS_SSH_PATH: /srv/state-zero-media
     volumes:
       - type: bind
