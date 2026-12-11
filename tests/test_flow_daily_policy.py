@@ -50,6 +50,51 @@ class DailyFlowPolicyTests(unittest.TestCase):
                                      'expected_model': 'NARWHAL', 'actual_model': 'BELUGA'}))
         return marker
 
+    def test_nano3_native_2k_art_fits_card_and_start_frame_without_upscale(self):
+        from io import BytesIO
+        from composite import process_image_card
+        from google_video_client import GoogleVideoClient
+
+        client = FlowMediaClient()
+        model = 'BELUGA_THINKING_MED'
+        output = self.root / 'generated_art.png'
+        raw = self.root / 'flow_art_attempt_1.png'
+        Image.new('RGB', (1752, 2336), 'blue').save(raw)
+
+        def submit(command, timeout, marker):
+            self.assertIn('nano3', command)
+            marker.write_text(json.dumps({'state': 'forwarded', 'selected_model': 'Nano Banana 3',
+                                          'expected_model': model, 'actual_model': model,
+                                          'resolution_actual': 2, 'thinking_actual': 2}))
+            return {'count': 1, 'model': model,
+                    'images': [{'media_name': 'exact', 'local_path': str(raw), 'model_name_type': None}]}
+
+        with patch.multiple('flow_media_client', FLOW_IMAGE_ALIAS='nano3', FLOW_IMAGE_LABEL='Nano Banana 3',
+                            FLOW_IMAGE_ENUM=model, FLOW_IMAGE_WIRE=model), \
+                patch.dict(os.environ, {'FLOW_IMAGE_UPSCALE_2K': 'true'}), \
+                patch.object(client, '_run_json', side_effect=submit), \
+                patch('flow_media_client.run_bounded') as upscale:
+            self.freeze()
+            self.assertEqual(client.generate_image({}, output), output)
+        upscale.assert_not_called()
+        diagnostics = json.loads((self.root / 'flow_image_diagnostics.json').read_text())
+        self.assertEqual(diagnostics['model'], 'Nano Banana 3')
+        self.assertEqual((diagnostics['source_width'], diagnostics['source_height']), (1752, 2336))
+        self.assertEqual((diagnostics['resolution_actual'], diagnostics['thinking_actual']), (2, 2))
+
+        card = self.root / 'card.png'
+        with patch('composite.build_ui_overlay', return_value=Image.new('RGBA', (1080, 1920))):
+            process_image_card(output, {}, card)
+        with Image.open(card) as image:
+            self.assertEqual(image.size, (1080, 1920))
+            self.assertEqual(image.getpixel((0, 416)), (255, 255, 255))
+            self.assertEqual(image.getpixel((1079, 417)), (0, 0, 255))
+            self.assertEqual(image.getpixel((1079, 1856)), (0, 0, 255))
+            self.assertEqual(image.getpixel((0, 1857)), (255, 255, 255))
+        encoded, _ = GoogleVideoClient._to_letterboxed_png_bytes(output)
+        with Image.open(BytesIO(encoded)) as frame:
+            self.assertEqual(frame.size, (1080, 1920))
+
     def test_corrupt_image_recovers_exact_original_without_another_submission(self):
         self.freeze()
         client = FlowMediaClient()
@@ -798,11 +843,12 @@ class DailyFlowPolicyTests(unittest.TestCase):
         }))
         raise FlowCommandError('image', category, submission_state='blocked_before_submission')
 
-    def test_guard_block_with_lost_cli_reply_defers_to_final_slot_api(self):
+    def test_nano3_guard_block_with_lost_cli_reply_defers_to_final_slot_api(self):
         self.freeze()
         target = self.root / 'generated_art.png'
-        with patch.object(FlowMediaClient, '_generate_image',
-                          side_effect=lambda *args: self.block_image(category='pre_submit_timeout')) as flow, \
+        with patch('flow_media_client.FLOW_IMAGE_LABEL', 'Nano Banana 3'), \
+                patch.object(FlowMediaClient, '_generate_image',
+                             side_effect=lambda *args: self.block_image(category='pre_submit_timeout')) as flow, \
                 patch.object(FlowMediaClient, '_omni_final_slot', side_effect=[False, True]), \
                 patch('flow_media_client.GoogleImageClient') as api, \
                 patch('notifier.safe_notify_status', return_value=True):

@@ -366,7 +366,7 @@ class ShadowGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch.dict(os.environ, {"STATE_ZERO_PRIVATE_ROOT": tmpdir}, clear=True):
                 with patch.object(flow_shadow_preflight, "inspect_editor") as browser:
-                    self.assertEqual(flow_shadow_preflight.main(), 3)
+                    self.assertEqual(flow_shadow_preflight.main([]), 3)
                     browser.assert_not_called()
             report = json.loads((Path(tmpdir) / "runtime/state/flow_shadow/preflight.json").read_text())
             self.assertEqual(report["status"], "project_id_missing")

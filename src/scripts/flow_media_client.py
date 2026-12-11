@@ -1180,13 +1180,13 @@ class FlowMediaClient:
             submission = json.loads(marker.read_text()) if marker and marker.exists() else {}
         except (OSError, ValueError):
             submission = {}
-        beluga_confirmed = (submission.get("state") == "forwarded" and
+        model_confirmed = (submission.get("state") == "forwarded" and
                             submission.get("expected_model") == FLOW_IMAGE_ENUM and
                             submission.get("actual_model") == FLOW_IMAGE_WIRE and
                             submission.get("selected_model") == FLOW_IMAGE_LABEL)
         if (payload.get("model") != FLOW_IMAGE_ENUM or
                 wire_model not in (None, FLOW_IMAGE_WIRE) or
-                not beluga_confirmed):
+                not model_confirmed):
             raise FlowCommandError('image', 'provider_rejected', detail='Flow image MODEL differs from requested settings')
         try:
             if not item.get("local_path"):
@@ -1202,7 +1202,9 @@ class FlowMediaClient:
         self._write_diagnostics(diagnostics, {"original_sha256": source_hash, "result": payload})
         try:
             upscaled = False
-            if not recovered and os.getenv("FLOW_IMAGE_UPSCALE_2K", "false").lower() == "true" and self._generation_seconds() >= 300:
+            if (not recovered and FLOW_IMAGE_ALIAS != 'nano3'
+                    and os.getenv("FLOW_IMAGE_UPSCALE_2K", "false").lower() == "true"
+                    and self._generation_seconds() >= 300):
                 media_id, project_id = item.get("media_name"), payload.get("project_id")
                 if media_id and project_id:
                     upscale_dir = output_path.parent / "flow_upscale"
@@ -1234,10 +1236,12 @@ class FlowMediaClient:
                 staged = output_path.with_name('.generated_art.staged.png')
                 image.convert("RGB").save(staged, "PNG")
                 staged.replace(output_path)
+            image_settings = {key: submission.get(key) for key in ('resolution_actual', 'thinking_actual')} if FLOW_IMAGE_ALIAS == 'nano3' else {}
             self._write_diagnostics(output_path.with_name("flow_image_diagnostics.json"), {
+                **image_settings,
                 "provider": "flow", "started_at": started_at,
                 "ended_at": datetime.now(timezone.utc).isoformat(),
-                "model": FLOW_IMAGE_LABEL, "selected_model": submission.get("selected_model"), "wire_model": submission.get("actual_model"), "response_model": wire_model, "model_attribution_confirmed": beluga_confirmed,
+                "model": FLOW_IMAGE_LABEL, "selected_model": submission.get("selected_model"), "wire_model": submission.get("actual_model"), "response_model": wire_model, "model_attribution_confirmed": model_confirmed,
                 "aspect": "3:4", "source_width": width,
                 "source_height": height, "flow_2k_upscaled": upscaled,
                 "media_id": item.get("media_name"), "project_id": payload.get("project_id"),

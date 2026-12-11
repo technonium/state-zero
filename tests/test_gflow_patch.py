@@ -273,6 +273,83 @@ class ImageSubmissionGuardTests(unittest.IsolatedAsyncioTestCase):
         row = [None, None, None, 123, 4, model, None, None, [[[prompt]]]]
         return 'f.req=' + json.dumps([[['ogiZ0b', json.dumps([None, [row], 1]), None, 'generic']]])
 
+    @staticmethod
+    def nano3_body(model='BELUGA_THINKING_MED', aspect=4, count=1, thinking=2, resolution=2):
+        import json
+
+        row = [None, None, None, 123, aspect, model, None, None, [[['cloud']]],
+               '12345678-1234-4234-8234-123456789012', '12345678-1234-4234-8234-123456789013',
+               thinking, None, None, resolution]
+        return 'f.req=' + json.dumps([[['ogiZ0b', json.dumps([None, [row], count]), None, 'generic']]])
+
+    async def test_nano3_guard_hard_blocks_identity_and_records_soft_drift(self):
+        import json
+        from gflow_cli.api.image import Model
+        from gflow_cli.api.transports.migrated_composer import _guard_image_submit
+
+        for fields, label, refs, forwards in (
+            ({}, 'Nano Banana 3', (), True),
+            ({'resolution': 1, 'thinking': 3}, 'Nano Banana 3', (), True),
+            ({'model': 'BELUGA'}, 'Nano Banana 3', (), False),
+            ({'aspect': 1}, 'Nano Banana 3', (), False),
+            ({'count': 2}, 'Nano Banana 3', (), False),
+            ({}, 'Nano Banana 3 Lite', (), False),
+            ({}, 'Nano Banana 3', ('missing-reference',), False),
+        ):
+            with self.subTest(fields=fields, label=label, refs=refs), tempfile.TemporaryDirectory() as tmp:
+                marker = Path(tmp) / 'submit'
+                marker.write_text('submit_attempted\n')
+                route = MagicMock(abort=AsyncMock(), continue_=AsyncMock())
+                with patch.dict(os.environ, {'GFLOW_SHADOW_SUBMIT_MARKER': str(marker)}):
+                    await _guard_image_submit(route, MagicMock(post_data=self.nano3_body(**fields)),
+                                              refs, Model.BELUGA_THINKING_MED, label)
+                evidence = json.loads(marker.read_text())
+                self.assertEqual(evidence['state'], 'forwarded' if forwards else 'blocked_before_submission')
+                self.assertEqual(evidence['thinking_actual'], fields.get('thinking', 2))
+                self.assertEqual(evidence['resolution_actual'], fields.get('resolution', 2))
+                self.assertEqual(route.continue_.await_count, int(forwards))
+                self.assertEqual(route.abort.await_count, int(not forwards))
+
+    async def test_nano3_preflight_aborts_before_reading_wire(self):
+        from gflow_cli.api.image import Model
+        from ops.flow_shadow_preflight import inspect_nano3_wire
+
+        for fields in ({}, {'thinking': 3, 'resolution': 1}):
+            with self.subTest(fields=fields):
+                page = MagicMock(close=AsyncMock())
+                page.context.route = AsyncMock()
+                page.context.unroute = AsyncMock()
+                route = MagicMock(abort=AsyncMock(), continue_=AsyncMock())
+                recaptcha = MagicMock(abort=AsyncMock(), continue_=AsyncMock())
+                recaptcha.request.url = 'https://www.google.com/recaptcha/enterprise/reload'
+                unknown = MagicMock(abort=AsyncMock(), continue_=AsyncMock())
+                unknown.request.url = 'https://flow.google.com/batchexecute?rpcids=unknown'
+                route.request.url = 'https://flow.google.com/batchexecute?rpcids=ogiZ0b'
+                route.request.post_data = self.nano3_body(**fields)
+                composer = MagicMock(send_prompt=AsyncMock(), _pre_submit_gate=AsyncMock(),
+                                     _click=AsyncMock(), _shadow_image_model_label='Nano Banana 3')
+
+                async def click(*args, **kwargs):
+                    capture = page.context.route.await_args.args[1]
+                    await capture(recaptcha)
+                    await capture(unknown)
+                    await capture(route)
+
+                composer._click.side_effect = click
+                wire = await inspect_nano3_wire(page, composer,
+                    MagicMock(model=Model.BELUGA_THINKING_MED, prompt='fixture'))
+                self.assertEqual(wire, {'model_key': 'BELUGA_THINKING_MED', 'aspect': 4, 'count': 1,
+                                       'resolution_int': fields.get('resolution', 2),
+                                       'thinking_int': fields.get('thinking', 2), 'guard_passed': True})
+                route.abort.assert_awaited_once()
+                route.continue_.assert_not_awaited()
+                recaptcha.continue_.assert_awaited_once()
+                recaptcha.abort.assert_not_awaited()
+                unknown.abort.assert_awaited_once()
+                unknown.continue_.assert_not_awaited()
+                page.close.assert_awaited_once()
+                page.context.unroute.assert_awaited_once()
+
     def test_model_is_validated_at_request_field_not_in_prompt(self):
         from gflow_cli.api.image import Model
         from gflow_cli.api.transports.migrated_composer import _image_body_problem
@@ -408,6 +485,17 @@ class NanoBanana21SelectionTests(unittest.TestCase):
         labels = ['Nano Banana 2', '🍌 Nano Banana 2.1 arrow_drop_down', 'Nano Banana 2 Lite', 'Nano Banana 2.1 Lite', 'Nano Banana 2.10', 'Nano Banana 2.1 [Lower Priority]']
         self.assertEqual([label for label in labels if matcher.matches(label)], [labels[1]])
 
+    def test_nano3_matcher_accepts_only_exact_label(self):
+        from gflow_cli.api.image import Model
+        from gflow_cli.api.transports.migrated_composer import IMAGE_MODEL_MENU_MATCHERS
+
+        matcher = IMAGE_MODEL_MENU_MATCHERS[Model.BELUGA_THINKING_MED]
+        labels = ['Nano Banana 3', '🍌 Nano Banana 3 arrow_drop_down', 'Nano Banana 3.1',
+                  'Nano Banana 3 Lite', 'Nano Banana 3 Pro', 'Nano Banana 2', 'Nano Banana 2.1',
+                  'Nano Banana 3 [Lower Priority]']
+        self.assertEqual([label for label in labels if matcher.matches(label)], labels[:2])
+
+
 @unittest.skipIf(MigratedComposer is None, 'Requires pinned gflow')
 class NanoBanana21ReadbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_model_fails_before_submit(self):
@@ -488,14 +576,15 @@ class ImageAspectMenuTests(unittest.IsolatedAsyncioTestCase):
         self.request = GenerateImageRequest(prompt=self.FIXTURE_PROMPT, aspect=Aspect.PORTRAIT_THREE_FOUR,
                                             model=Model.NARWHAL)
 
-    async def fixture(self, *, aspect='9:16', dropdown=True, missing=False, opens=True, video=False):
+    async def fixture(self, *, aspect='9:16', dropdown=True, missing=False, opens=True, video=False, nano3=False, nano3_controls=True):
         import json
 
         config = json.dumps({
-            'aspect': aspect, 'dropdown': dropdown, 'opens': opens, 'video': video,
+            'aspect': aspect, 'dropdown': dropdown, 'opens': opens, 'video': video, 'nano3_controls': nano3_controls and nano3,
             'aspects': [item for item in self.aspect_items if not (missing and item.startswith('3:4 '))],
             'models': (['Omni 1.2 Flash', 'Omni 1.1 Flash Leaving 7 Dec', 'Veo 3.1 - Lite'] if video
-                       else ['🍌 Nano Banana Pro', '🍌 Nano Banana 2 Lite', '🍌 Nano Banana 2.1']),
+                       else ['🍌 Nano Banana Pro', '🍌 Nano Banana 2 Lite', '🍌 Nano Banana 2.1']
+                       + (['🍌 Nano Banana 3'] if nano3 else [])),
         })
         await self.page.set_content('''<button class="settings-trigger-button">Settings</button>
         <div contenteditable="true"></div>
@@ -519,6 +608,7 @@ class ImageAspectMenuTests(unittest.IsolatedAsyncioTestCase):
           + (cfg.video ? group(radio(icon('crop_16_9') + ' 16:9', false), radio(icon('crop_9_16') + ' 9:16', true))
                        : cfg.dropdown ? picker('aspect', cfg.aspect, 'aspect-ratio-menu-trigger') : '')
           + picker('model', cfg.video ? 'Veo 3.1 - Lite' : '🍌 Nano Banana Pro')
+          + (cfg.nano3_controls ? group(radio('1k', true), radio('2k', false)) : '')
           + (cfg.video ? group(radio('360p', false), radio('720p', true))
                        : group(radio('Low', false), radio('Medium', false), radio('High', true)))
           + (!cfg.video && !cfg.dropdown
@@ -574,6 +664,31 @@ class ImageAspectMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('3:4', await self.page.locator('#aspect').text_content())
         radio = self.page.locator('[role=radio]').filter(has_text='x1')
         self.assertEqual(await radio.get_attribute('aria-checked'), 'true')
+
+    async def test_nano3_settings_order_and_missing_resolution_is_soft(self):
+        from dataclasses import replace
+        from gflow_cli.api.image import Model
+        request = replace(self.request, model=Model.BELUGA_THINKING_MED)
+        for controls in (True, False):
+            with self.subTest(controls=controls):
+                if not controls:
+                    await self.page.goto('data:text/html,')
+                await self.fixture(nano3=True, nano3_controls=controls)
+                await self.composer.apply_image_settings(self.page, request)
+                self.assertEqual((await self.clicks())[:-1],
+                                 ['model', '🍌 Nano Banana 3', 'aspect', '3:4 Portrait']
+                                 + (['2k'] if controls else []) + ['Low', 'x1'])
+
+    async def test_nano3_missing_model_is_hard(self):
+        from dataclasses import replace
+        from gflow_cli.api.image import Model
+        from gflow_cli.exceptions import ConfigurationError
+
+        request = replace(self.request, model=Model.BELUGA_THINKING_MED)
+        await self.fixture()
+        with self.assertRaisesRegex(ConfigurationError, 'expected_model_not_offered'):
+            await self.composer.apply_image_settings(self.page, request)
+        self.assertNotIn('x1', await self.clicks())
 
     async def test_dropdown_already_selected_does_not_click(self):
         await self.fixture(aspect='3:4')

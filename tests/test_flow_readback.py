@@ -17,12 +17,12 @@ MEDIA = '22222222-2222-4222-8222-222222222222'
 WORKFLOW = '33333333-3333-4333-8333-333333333333'
 
 
-def listing(media=MEDIA, seed=123, prompt='synthetic', model=36, aspect=4, fields=15):
+def listing(media=MEDIA, seed=123, prompt='synthetic', model=36, aspect=4, fields=15, dimensions=(768, 1024)):
     details = [None] * fields
     details[1] = seed; details[7] = prompt; details[8] = model
     details[13] = 'https://flow-content.google/original'; details[14] = aspect
     return [None, [[WORKFLOW, None, None, ['unique.png', [], None, None, media, None, []], PROJECT]],
-            [[media, PROJECT, WORKFLOW, None, None, [], [details, None, [768, 1024]]]], [], None, None, None, []]
+            [[media, PROJECT, WORKFLOW, None, None, [], [details, None, list(dimensions)]]], [], None, None, None, []]
 
 
 def upload_listing():
@@ -55,6 +55,20 @@ class ReadbackTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(model=model, aspect=aspect), self.assertRaises(ReadbackUnavailable):
                 select_image(decode_listing(listing(model=model, aspect=aspect, fields=19), PROJECT),
                              self.context())
+
+    def test_nano3_measured_listing_requires_its_model_code(self):
+        from flow_readback import ReadbackIdentityError
+
+        context = self.context() | {'model': 'BELUGA_THINKING_MED'}
+        with patch.multiple('flow_readback', FLOW_IMAGE_WIRE='BELUGA_THINKING_MED',
+                            FLOW_IMAGE_LISTING_CODE=38):
+            measured = decode_listing(listing(model=38, fields=19, dimensions=(1752, 2336)), PROJECT)
+            image = select_image(measured, context)
+            self.assertEqual((image.media_id, image.dimensions, context['candidate_count']),
+                             (MEDIA, (1752, 2336), 1))
+            old_model = decode_listing(listing(model=36, fields=19, dimensions=(1752, 2336)), PROJECT)
+            with self.assertRaisesRegex(ReadbackIdentityError, 'Recovered image settings differ'):
+                select_image(old_model, context)
 
     def test_ambiguous_results_do_not_choose_newest(self):
         payload = listing()

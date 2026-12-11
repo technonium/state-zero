@@ -1,0 +1,131 @@
+diff --git a/src/gflow_cli/api/image.py b/src/gflow_cli/api/image.py
+index 680328d..304b8ba 100644
+--- a/src/gflow_cli/api/image.py
++++ b/src/gflow_cli/api/image.py
+@@ -96,6 +96,7 @@ class Model(StrEnum):
+     """
+ 
+     NARWHAL = "NARWHAL"
++    BELUGA_THINKING_MED = "BELUGA_THINKING_MED"
+     GEM_PIX_2 = "GEM_PIX_2"
+     IMAGEN_3_5 = "IMAGEN_3_5"
+     HARBOR_SEAL = "HARBOR_SEAL"
+@@ -138,6 +139,7 @@ _MODEL_FROM_CLI: Mapping[str, Model] = MappingProxyType(
+         # NARWHAL — Nano Banana 2
+         "narwhal": Model.NARWHAL,
+         "nano2": Model.NARWHAL,
++        "nano3": Model.BELUGA_THINKING_MED,
+         "nano-banana-2": Model.NARWHAL,
+         "nano_banana_2": Model.NARWHAL,
+         "nanobanana2": Model.NARWHAL,
+diff --git a/src/gflow_cli/api/transports/migrated_composer.py b/src/gflow_cli/api/transports/migrated_composer.py
+index 1e99fd8..c8d485c 100644
+--- a/src/gflow_cli/api/transports/migrated_composer.py
++++ b/src/gflow_cli/api/transports/migrated_composer.py
+@@ -423,6 +423,8 @@ class ModelMenuMatcher:
+ 
+     def matches(self, text: str) -> bool:
+         folded = text.casefold()
++        if self.contains == "Nano Banana 3":
++            return bool(re.fullmatch(r"\s*(?:🍌\s*)?nano banana 3(?:\s*arrow_drop_down)?\s*", folded))
+         if (self.contains == "Nano Banana 2.1" and not re.search(r"\bnano banana 2\.1(?![\d.])\b", folded)) or self.contains.casefold() not in folded:
+             return False
+         if self.excludes is None:
+@@ -473,6 +475,7 @@ IMAGE_MODEL_MENU_MATCHERS: dict[ImageModel, ModelMenuMatcher] = {
+     # Exact enough to exclude the separate "Nano Banana 2 Lite" entry without
+     # depending on the decorative banana glyph that precedes both live labels.
+     ImageModel.NARWHAL: ModelMenuMatcher("Nano Banana 2.1", excludes=("Lite", LOWER_PRIORITY_TAG)),
++    ImageModel.BELUGA_THINKING_MED: ModelMenuMatcher("Nano Banana 3"),
+     ImageModel.GEM_PIX_2: ModelMenuMatcher("Nano Banana Pro"),
+     ImageModel.HARBOR_SEAL: ModelMenuMatcher("Nano Banana 2 Lite"),
+ }
+@@ -1013,19 +1016,45 @@ def _image_body_problem(
+     return None
+ 
+ 
++def _image_submit_evidence(body: str, reference_ids: tuple[str, ...], model: ImageModel | None,
++                           selected_label: str | None, payload: list[Any] | None) -> dict[str, Any]:
++    problem = _image_body_problem(body, reference_ids, model)
++    row = payload[1][0] if payload else []
++    actual = row[5] if row and isinstance(row[5], str) and row[5] in {
++        "NARWHAL", "BELUGA", "BELUGA_THINKING_MED", "GEM_PIX_2", "HARBOR_SEAL"
++    } else "unknown"
++    label = None
++    for variant in (ImageModel.NARWHAL, ImageModel.BELUGA_THINKING_MED):
++        matcher = IMAGE_MODEL_MENU_MATCHERS[variant]
++        if selected_label and matcher.matches(selected_label):
++            label = matcher.contains
++            break
++    if not problem and model in (ImageModel.NARWHAL, ImageModel.BELUGA_THINKING_MED):
++        expected_label = IMAGE_MODEL_MENU_MATCHERS[model].contains
++        if label != expected_label:
++            problem = f"migrated host: {expected_label} selected label was not confirmed"
++        elif len(payload[1]) != 1 or payload[2] != 1 or row[4] != 4:
++            problem = "migrated host: image submit differs from requested 3:4 and count 1"
++    evidence = {"expected_model": model.value if model else None, "selected_model": label,
++                "actual_model": actual, "reason": problem}
++    if model is ImageModel.BELUGA_THINKING_MED:
++        # Measured tail: the request's two UUIDs, thinking, two slots, resolution.
++        offsets = [i for i in range(9, len(row) - 5)
++                   if all(isinstance(v, str) and UUID_RE.fullmatch(v) for v in row[i:i + 2])]
++        thinking, resolution = None, None
++        if len(offsets) == 1:
++            i = offsets[0]
++            thinking, resolution = (v if type(v) is int else None for v in (row[i + 2], row[i + 5]))
++        evidence.update(thinking_actual=thinking, resolution_actual=resolution)
++    return evidence
++
++
+ async def _guard_image_submit(route: Any, raw_request: Any,
+                                      reference_ids: tuple[str, ...], model: ImageModel | None, selected_label: str | None = None, readback_context=None, prompt=None) -> str | None:
+     body = _post_data(raw_request)
+-    problem = _image_body_problem(body, reference_ids, model)
+     payload = _image_submit_payload(body)
+-    if not problem and model is ImageModel.NARWHAL and (
+-        not selected_label or not IMAGE_MODEL_MENU_MATCHERS[model].matches(selected_label)
+-    ):
+-        problem = "migrated host: Nano Banana 2.1 selected label was not confirmed"
+-    if not problem and model is ImageModel.NARWHAL and (
+-        len(payload[1]) != 1 or payload[2] != 1 or payload[1][0][4] != 4
+-    ):
+-        problem = "migrated host: image submit differs from requested 3:4 and count 1"
++    evidence = _image_submit_evidence(body, reference_ids, model, selected_label, payload)
++    problem = evidence["reason"]
+     marker = os.getenv("GFLOW_SHADOW_SUBMIT_MARKER")
+     if marker:
+         target = Path(marker)
+@@ -1042,13 +1071,8 @@ async def _guard_image_submit(route: Any, raw_request: Any,
+                 bind_request(readback_context, marker, payload, prompt)
+             except Exception:
+                 problem = "image submission context could not be persisted"
+-        evidence = {"state": "blocked_before_submission" if problem else "forwarded",
+-                    "expected_model": model.value if model else None,
+-                    "selected_model": "Nano Banana 2.1" if selected_label and IMAGE_MODEL_MENU_MATCHERS[ImageModel.NARWHAL].matches(selected_label) else None,
+-                    "actual_model": payload[1][0][5] if payload and isinstance(payload[1][0][5], str) and payload[1][0][5] in
+-                        {"NARWHAL", "BELUGA", "GEM_PIX_2", "HARBOR_SEAL"} else "unknown",
+-                    "reason": problem,
+-                    "readback_hash": identity_hash(readback_context) if readback_context is not None and not problem else None}
++        evidence.update(state="blocked_before_submission" if problem else "forwarded", reason=problem,
++                        readback_hash=identity_hash(readback_context) if readback_context is not None and not problem else None)
+         temporary = target.with_suffix(target.suffix + ".tmp")
+         with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as handle:
+             json.dump(evidence, handle)
+@@ -1620,6 +1644,18 @@ class MigratedComposer:
+             await self._select(page, pane, axis="mode", lig="image")
+             await self._select_image_model(page, pane, request.model)
+             await self._select_image_aspect(page, pane, request.aspect)
++            if request.model is ImageModel.BELUGA_THINKING_MED:
++                for label in ("2k", "Low"):
++                    control = pane.get_by_role("radio", name=label, exact=True)
++                    try:
++                        await control.click(timeout=2000)
++                        await page.wait_for_function(
++                            "(label) => [...document.querySelectorAll('[role=radio]')].some("
++                            "r => r.innerText.trim() === label && r.getAttribute('aria-checked') === 'true')",
++                            arg=label, timeout=2000,
++                        )
++                    except PlaywrightTimeoutError:
++                        log.warning("nano3_control_missing", label=label)
+             await self._select(page, pane, axis="count", text=f"x{request.count}")
+             log.info(
+                 "migrated.image_settings_applied",

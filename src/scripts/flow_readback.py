@@ -7,7 +7,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from state_zero_models import FLOW_IMAGE_ENUM, FLOW_IMAGE_LABEL, FLOW_IMAGE_WIRE, FLOW_VIDEO_RESULT, FLOW_VIDEO_LABEL, flow_video_model_matches
+from state_zero_models import FLOW_IMAGE_ENUM, FLOW_IMAGE_LABEL, FLOW_IMAGE_LISTING_CODE, FLOW_IMAGE_WIRE, FLOW_VIDEO_RESULT, FLOW_VIDEO_LABEL, flow_video_model_matches
 from urllib.parse import parse_qs, unquote_plus, urljoin, urlsplit, urlunsplit
 
 
@@ -224,7 +224,7 @@ def select_image(listing, data):
             details = row[6][0]
             # Flow added trailing fields to new image records on 18 Nov 2026 (15 -> 19);
             # model and aspect keep their positions, so those stay exact.
-            if len(details) < 15 or details[8] != 36 or details[14] != 4:
+            if len(details) < 15 or details[8] != FLOW_IMAGE_LISTING_CODE or details[14] != 4:
                 raise ReadbackIdentityError('Recovered image settings differ')
             if min(image.dimensions) < 512 or abs(image.dimensions[0] / image.dimensions[1] - .75) > .015:
                 raise ReadbackUnavailable('Recovered image dimensions differ')

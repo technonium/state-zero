@@ -6,6 +6,8 @@ import io
 import inspect
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime
@@ -246,6 +248,26 @@ class ReleaseOneBoundaryTests(unittest.TestCase):
         self.assertIn('nano2',client.image_command({},self.root/'art.png'))
         self.assertIn('omni-1.2-flash',client.video_command('prompt',self.root/'art.png',self.root/'clip.mp4'))
 
+    def test_flow_image_model_defaults_to_nano2_and_fails_closed_on_unknown_value(self):
+        script = ('import state_zero_models as m; print(m.FLOW_IMAGE_ALIAS, m.FLOW_IMAGE_LABEL, '
+                  'm.FLOW_IMAGE_ENUM, m.FLOW_IMAGE_WIRE, m.FLOW_IMAGE_LISTING_CODE, sep="|")')
+        env = os.environ | {'PYTHONPATH': str(ROOT / 'src/scripts')}
+        env.pop('FLOW_IMAGE_MODEL', None)
+        for value, expected in (
+            (None, 'nano2|Nano Banana 2.1|NARWHAL|BELUGA|36'),
+            ('nano2', 'nano2|Nano Banana 2.1|NARWHAL|BELUGA|36'),
+            ('nano3', 'nano3|Nano Banana 3|BELUGA_THINKING_MED|BELUGA_THINKING_MED|38'),
+        ):
+            with self.subTest(value=value):
+                selected_env = env if value is None else env | {'FLOW_IMAGE_MODEL': value}
+                result = subprocess.run([sys.executable, '-c', script], env=selected_env,
+                                        capture_output=True, text=True, check=True)
+                self.assertEqual(result.stdout.strip(), expected)
+        invalid = subprocess.run([sys.executable, '-c', script], env=env | {'FLOW_IMAGE_MODEL': 'invalid'},
+                                 capture_output=True, text=True)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn('FLOW_IMAGE_MODEL must be nano2 or nano3', invalid.stderr)
+
     def test_patch_and_installed_model_literals_equal_constants_without_app_import(self):
         from gflow_cli.api.transports import migrated_composer as m
         from gflow_cli.api.image import Model
@@ -253,6 +275,8 @@ class ReleaseOneBoundaryTests(unittest.TestCase):
         self.assertEqual(m.IMAGE_MODEL_MENU_MATCHERS[Model.NARWHAL].contains,models.FLOW_IMAGE_LABEL)
         self.assertEqual(m.VIDEO_MODEL_MENU_LABELS[VideoModel.OMNI_1_2_FLASH],models.FLOW_VIDEO_LABEL)
         self.assertEqual(Model.NARWHAL.value,models.FLOW_IMAGE_ENUM)
+        self.assertEqual(Model.from_cli('nano3'), Model.BELUGA_THINKING_MED)
+        self.assertEqual(m.IMAGE_MODEL_MENU_MATCHERS[Model.BELUGA_THINKING_MED].contains, 'Nano Banana 3')
         self.assertEqual(VideoModel.OMNI_1_2_FLASH.value,models.FLOW_VIDEO_RESULT)
         patches='\n'.join(p.read_text() for p in (ROOT/'ops').glob('*.patch'))
         import re
