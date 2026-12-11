@@ -28,6 +28,41 @@ class PanelRecoveryTest(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(package=name):
                     self.assertEqual(version(name), expected)
 
+    def test_daily_model_aliases_are_accepted_by_the_real_cli_parser(self):
+        from click import BadParameter
+        from click.testing import CliRunner
+        from flow_media_client import FlowMediaClient
+        from gflow_cli.cli import main
+        from state_zero_models import FLOW_VIDEO_ALIAS
+
+        client = FlowMediaClient(profile='fixture')
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+                'FLOW_PREFLIGHT_PROJECT_ID': '11111111-1111-4111-8111-111111111111'}):
+            directory = Path(tmp)
+            art = directory / 'frame.png'
+            art.touch()
+            commands = []
+            for alias in ('nano2', 'nano3'):
+                with patch('flow_media_client.FLOW_IMAGE_ALIAS', alias):
+                    commands.append((alias, client.image_command({}, art)))
+            commands.append((FLOW_VIDEO_ALIAS, client.video_command('fixture', art, directory / 'clip.mp4')))
+            for alias, argv in commands:
+                with self.subTest(alias=alias):
+                    group = main.commands[argv[1]]
+                    command = group.commands[argv[2]]
+                    with patch.object(command, 'callback') as callback:
+                        result = CliRunner().invoke(main, argv[1:], standalone_mode=False)
+                        self.assertIsNone(result.exception)
+                        self.assertEqual(result.exit_code, 0, result.output)
+                        callback.assert_called_once()
+                        self.assertEqual(callback.call_args.kwargs['model'], alias)
+
+                        callback.reset_mock()
+                        argv[argv.index('--model') + 1] = 'unsupported-model'
+                        rejected = CliRunner().invoke(main, argv[1:], standalone_mode=False)
+                        self.assertIsInstance(rejected.exception, BadParameter)
+                        callback.assert_not_called()
+
     async def test_image_identity_is_saved_before_download_failure(self):
         import json
         from types import SimpleNamespace

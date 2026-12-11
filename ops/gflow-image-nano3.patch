@@ -129,3 +129,16 @@ index 1e99fd8..c8d485c 100644
              await self._select(page, pane, axis="count", text=f"x{request.count}")
              log.info(
                  "migrated.image_settings_applied",
+diff --git a/src/gflow_cli/image_batch.py b/src/gflow_cli/image_batch.py
+index e0a1954..1434de8 100644
+--- a/src/gflow_cli/image_batch.py
++++ b/src/gflow_cli/image_batch.py
+@@ -74,7 +74,7 @@ def _prompt_hash(text: str) -> str:
+ 
+ 
+ ALLOWED_ASPECT_RATIOS: tuple[str, ...] = ("9:16", "16:9", "1:1", "4:3", "3:4")
+-ALLOWED_MODELS: tuple[str, ...] = ("nano2", "nano-pro", "nano2-lite", "image4", "imagen4")
++ALLOWED_MODELS: tuple[str, ...] = ("nano2", "nano3", "nano-pro", "nano2-lite", "image4", "imagen4")
+ MIN_PROMPTS = 1
+ MAX_PROMPTS = 50
+ # Maximum prompts allowed in a manifest batch. Intentionally small to keep
