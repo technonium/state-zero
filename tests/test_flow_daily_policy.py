@@ -792,18 +792,147 @@ class DailyFlowPolicyTests(unittest.TestCase):
         self.assertEqual(len(saved['attempts']), 2)
         self.assertNotIn('submit_attempted', saved['attempts'][0])
 
-    def test_marker_validation_refusal_survives_lost_cli_error_response(self):
+    def block_image(self, *args, category='blocked_before_submission'):
+        (self.root / 'flow_image_attempt_1.submit').write_text(json.dumps({
+            'state': 'blocked_before_submission', 'reason': 'Requested aspect differs',
+        }))
+        raise FlowCommandError('image', category, submission_state='blocked_before_submission')
+
+    def test_guard_block_with_lost_cli_reply_defers_to_final_slot_api(self):
         self.freeze()
-        def blocked(*args):
-            (self.root / 'flow_image_attempt_1.submit').write_text(json.dumps({
-                'state': 'blocked_before_submission', 'reason': 'Requested model differs'}))
-            raise FlowCommandError('image', 'pre_submit_timeout', submission_state='not_attempted')
-        with patch.object(FlowMediaClient, '_generate_image', side_effect=blocked) as flow, \
-                patch('flow_media_client.GoogleImageClient') as api:
-            with self.assertRaises(FlowCommandError):
-                FlowMediaClient().generate_image({}, self.root / 'generated_art.png')
+        target = self.root / 'generated_art.png'
+        with patch.object(FlowMediaClient, '_generate_image',
+                          side_effect=lambda *args: self.block_image(category='pre_submit_timeout')) as flow, \
+                patch.object(FlowMediaClient, '_omni_final_slot', side_effect=[False, True]), \
+                patch('flow_media_client.GoogleImageClient') as api, \
+                patch('notifier.safe_notify_status', return_value=True):
+            api.return_value.generate_from_json.side_effect = self.save_image
+            with self.assertRaisesRegex(FlowCommandError, 'awaiting_final_slot'):
+                FlowMediaClient().generate_image({}, target)
+            api.assert_not_called()
+            self.assertEqual(FlowMediaClient().generate_image({}, target), target)
+        flow.assert_called_once()
+        api.return_value.generate_from_json.assert_called_once()
+        saved = FlowMediaClient._read_diagnostics(self.root / 'flow_image_diagnostics.json')
+        self.assertEqual(saved['provider'], 'google_api')
+
+    def test_image_guard_block_preserves_frozen_inputs_and_alerts_once(self):
+        self.freeze()
+        target = self.root / 'generated_art.png'
+        with patch.object(FlowMediaClient, '_generate_image', side_effect=self.block_image) as flow, \
+                patch.object(FlowMediaClient, '_omni_final_slot', side_effect=[False] * 4 + [True]), \
+                patch('flow_media_client.GoogleImageClient') as api, \
+                patch('notifier.safe_notify_status', return_value=True) as notice:
+            api.return_value.generate_from_json.side_effect = self.save_image
+            for _ in range(4):
+                with self.assertRaisesRegex(FlowCommandError, 'awaiting_final_slot'):
+                    FlowMediaClient().generate_image({}, target)
+                self.assertIsNone(FlowMediaClient._pending_submission(self.root))
+                self.assertTrue(FlowMediaClient.validate_inputs(self.root))
+                api.assert_not_called()
+            self.assertEqual(FlowMediaClient().generate_image({}, target), target)
+        flow.assert_called_once()
+        self.assertEqual(len(list(self.root.glob('flow_image_attempt_*.submit'))), 1)
+        api.return_value.generate_from_json.assert_called_once()
+        saved = FlowMediaClient._read_diagnostics(self.root / 'flow_image_diagnostics.json')
+        self.assertEqual(saved['provider'], 'google_api')
+        self.assertEqual(saved['fallback_reason'], 'blocked_before_submission')
+        self.assertEqual(saved['notification_events']['FLOW_IMAGE_SETTINGS_BLOCKED']['channel'], 'telegram')
+        self.assertEqual(sum(call.args[1] == 'FLOW_IMAGE_SETTINGS_BLOCKED' for call in notice.call_args_list), 1)
+
+    def test_video_guard_block_defers_and_reuses_flow_image_for_api(self):
+        from flow_readback import identity_hash
+
+        self.freeze()
+        art = self.root / 'generated_art.png'
+        target = self.root / 'generated_video.mp4'
+        with patch.object(FlowMediaClient, '_generate_image',
+                          side_effect=lambda request, output, recovered: self.save_image(request, output)):
+            self.assertEqual(FlowMediaClient().generate_image({}, art), art)
+
+        def block_video(*args):
+            marker = self.root / 'flow_video_attempt_1.submit'
+            context = {'version': 1, 'request_hash': 'request', 'profile': 'shadow', 'project_id': 'project',
+                       'baseline': [], 'seed': 1, 'prompt_hash': 'prompt', 'model': 'macaron_cookie_i2v_8s',
+                       'aspect': 'portrait', 'count': 1, 'attempt': 1, 'frozen_inputs_sha256': 'frozen',
+                       'kind': 'video', 'source_hash': 'source', 'frame_id': 'frame', 'duration': 8,
+                       'wire_verified': False}
+            marker.with_suffix('.context.json').write_text(json.dumps(context))
+            marker.write_text(json.dumps({'state': 'blocked_before_submission', 'reason': 'video_request_settings_mismatch',
+                                          'readback_hash': identity_hash(context)}))
+            raise FlowCommandError('video', 'blocked_before_submission', submission_state='blocked_before_submission')
+
+        with patch.object(FlowMediaClient, '_generate_video', side_effect=block_video) as flow, \
+                patch.object(FlowMediaClient, '_omni_final_slot', side_effect=[False, True]), \
+                patch.object(FlowMediaClient, '_probe_video', return_value=(1080, 1920, 8, True)), \
+                patch('flow_media_client.GoogleVideoClient') as api, \
+                patch('notifier.safe_notify_status', return_value=True):
+            api.return_value.generate_from_image.side_effect = lambda prompt, image, path: path.write_bytes(b'video')
+            with self.assertRaisesRegex(FlowCommandError, 'awaiting_final_slot'):
+                FlowMediaClient().generate_video('original', art, target)
+            api.assert_not_called()
+            self.assertEqual(FlowMediaClient().generate_video('original', art, target), target)
+        flow.assert_called_once()
+        api.return_value.generate_from_image.assert_called_once_with('original', art, self.root / '.generated_video.api.mp4')
+
+    def test_fresh_final_slot_guard_block_uses_api_in_same_call(self):
+        self.freeze()
+        target = self.root / 'generated_art.png'
+        with patch.object(FlowMediaClient, '_generate_image', side_effect=self.block_image) as flow, \
+                patch.object(FlowMediaClient, '_omni_final_slot', return_value=True), \
+                patch('flow_media_client.GoogleImageClient') as api, \
+                patch('notifier.safe_notify_status', return_value=True):
+            api.return_value.generate_from_json.side_effect = self.save_image
+            self.assertEqual(FlowMediaClient().generate_image({}, target), target)
+        flow.assert_called_once()
+        api.return_value.generate_from_json.assert_called_once()
+
+    def test_terminal_rescue_after_guard_block_stays_local_only(self):
+        import time
+
+        self.freeze()
+        target = self.root / 'generated_art.png'
+        client = FlowMediaClient()
+        with patch.object(FlowMediaClient, '_generate_image', side_effect=self.block_image) as flow, \
+                patch('flow_media_client.GoogleImageClient') as api, \
+                patch('notifier.safe_notify_status', return_value=True):
+            with self.assertRaisesRegex(FlowCommandError, 'awaiting_final_slot'):
+                client.generate_image({}, target)
+            with patch.dict(os.environ, {'PIPELINE_TERMINAL_RESCUE_RUN': 'true',
+                                         'STATE_ZERO_LOCAL_ONLY_DEADLINE': str(time.time() + 60)}), \
+                    patch('utils.get_pipeline_now', return_value=datetime(2026, 12, 11, 14)):
+                self.assertFalse(client.local_pair_available(self.root))
+                with self.assertRaisesRegex(FlowCommandError, 'local_completion_unavailable'):
+                    client.generate_image({}, target)
         flow.assert_called_once()
         api.assert_not_called()
+
+    def test_blocked_reason_skips_bad_markers_and_sanitizes_reason(self):
+        (self.root / 'flow_image_attempt_1.submit').write_text('submit_attempted\n')
+        (self.root / 'flow_image_attempt_2.submit').write_text('{invalid')
+        marker = self.root / 'flow_image_attempt_3.submit'
+        marker.write_text(json.dumps({'state': 'blocked_before_submission'}))
+        self.assertEqual(FlowMediaClient._blocked_reason(self.root, 'image'), 'settings mismatch')
+        marker.write_text(json.dumps({'state': 'blocked_before_submission',
+                                      'reason': 'Bearer fixture-secret ' + 'mismatch ' * 20}))
+        reason = FlowMediaClient._blocked_reason(self.root, 'image')
+        self.assertEqual(len(reason), 120)
+        self.assertTrue(reason.startswith('[redacted] mismatch'))
+        self.assertNotIn('fixture-secret', reason)
+
+    def test_guard_block_alert_mentions_emergency_when_paid_fallback_is_disabled(self):
+        with patch.dict(os.environ, {'FLOW_API_FALLBACK_ENABLED': 'false'}):
+            self.freeze()
+            with patch.object(FlowMediaClient, '_generate_image', side_effect=self.block_image) as flow, \
+                    patch.object(FlowMediaClient, '_omni_final_slot', return_value=True), \
+                    patch('flow_media_client.GoogleImageClient') as api, \
+                    patch('notifier.safe_notify_status', return_value=True) as notice:
+                with self.assertRaisesRegex(FlowCommandError, 'attempts_exhausted'):
+                    FlowMediaClient().generate_image({}, self.root / 'generated_art.png')
+        flow.assert_called_once()
+        api.assert_not_called()
+        notice.assert_called_once()
+        self.assertIn('emergency reel', notice.call_args.args[2])
 
     @patch.object(FlowMediaClient, '_omni_final_slot', return_value=True)
     def test_video_budget_and_start_frame_identity_survive_later_invocation(self, _final_slot):

@@ -107,6 +107,20 @@ class FlowMediaClient:
         return (error.category in {'request_identity_unverified', 'original_asset_changed', 'execution_busy', 'validation_failed', 'provider_rejected', 'pre_submit_terminal'} or
                 error.category == 'generation_failed' and not error.retryable)
 
+    @staticmethod
+    def _blocked_reason(directory: Path, stage: str) -> str:
+        """Read the guard's reason, skipping raw or broken markers."""
+        for marker in sorted(directory.glob(f'flow_{stage}_attempt_*.submit')):
+            try:
+                evidence = json.loads(marker.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(evidence, dict) and evidence.get('state') == 'blocked_before_submission':
+                reason = evidence.get('reason')
+                if isinstance(reason, str) and reason.strip():
+                    return sanitize_error(reason)[:120]
+        return 'settings mismatch'
+
     def _notify_transition(self, diagnostics: Path, status: str, message: str) -> None:
         saved = FlowMediaClient._read_diagnostics(diagnostics)
         events = saved.get('notification_events', {})
@@ -397,8 +411,8 @@ class FlowMediaClient:
         while True:
             saved = FlowMediaClient._read_diagnostics(diagnostics)
             attempts = self._daily_attempts(stage, diagnostics)
-            if any(a.get('submission') == 'blocked_before_submission' for a in attempts):
-                raise FlowCommandError(stage, 'provider_rejected', detail='Recorded Flow SETTINGS validation failed before forwarding.')
+            # A guard block stops Flow for this stage and preserves the final-slot API path.
+            blocked = any(a.get('submission') == 'blocked_before_submission' for a in attempts)
             last = attempts[-1] if attempts else {}
             failure = saved.get('processing_failure') or saved.get('failure') or last.get('failure') or {}
             error = FlowCommandError(stage, **failure) if failure else None
@@ -472,7 +486,7 @@ class FlowMediaClient:
             if stage == 'image' and unresolved and get_pipeline_now().hour < 12:
                 raise FlowCommandError(stage,'request_identity_unverified',
                     detail='Submitted result remains unresolved; retry read-only search next slot. Paid API is eligible from 12:00 IST.')
-            skip_flow = identified or unresolved or pre_submit >= 2 or error and error.category == 'credits_exhausted'
+            skip_flow = blocked or identified or unresolved or pre_submit >= 2 or error and error.category == 'credits_exhausted'
             if used < 2 and not skip_flow and self._generation_seconds() >= flow_timeout + flow_reserve:
                 number = max([a['number'] for a in attempts], default=0) + 1
                 attempt = {'number': number, 'reserved_at': time.time()}
@@ -537,6 +551,16 @@ class FlowMediaClient:
                     self._save_attempt(diagnostics, attempt | {'failure': failure})
                     self._write_diagnostics(diagnostics, {'failure': failure})
                     raise FlowCommandError(stage, **failure) from exc
+            if blocked:
+                reason = self._blocked_reason(diagnostics.parent, stage)
+                outcome = ("Paid API makes today's post at 13:00." if fallback_enabled else
+                           'Paid fallback is disabled; the 14:00 rescue will post the emergency reel.')
+                self._notify_transition(diagnostics, f'FLOW_{stage.upper()}_SETTINGS_BLOCKED',
+                    f'Flow {stage}: settings check failed ({reason}); nothing was sent. {outcome} '
+                    'Flow settings need a code update.')
+                if stage == 'image' and not self._omni_final_slot():
+                    raise FlowCommandError(stage, 'awaiting_final_slot', retryable=True,
+                        detail='Flow refused mismatched settings before sending; paid API is eligible from 13:00 IST.')
             if stage == 'video' and not self._omni_final_slot():
                 raise FlowCommandError(stage, 'awaiting_final_slot', retryable=True,
                                        detail='Video not ready; Omni creation is eligible from 13:00 IST.')
