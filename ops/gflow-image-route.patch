@@ -1,0 +1,97 @@
+--- a/src/gflow_cli/api/transports/migrated_composer.py
++++ b/src/gflow_cli/api/transports/migrated_composer.py
+@@ -980,4 +980,23 @@
+ 
+ 
++def _image_route_kind(url: str, body: str) -> str | None:
++    """Classify by RPC IDs only. Background calls can echo the entire prompt."""
++    from urllib.parse import parse_qs
++    query = [rpc for group in parse_qs(urlsplit(url).query).get("rpcids", []) for rpc in group.split(",")]
++    try:
++        outer, _ = json.JSONDecoder().raw_decode(body.split("f.req=", 1)[1])
++        ids = [row[0] if isinstance(row, list) and row else None for group in outer for row in group]
++    except (ValueError, IndexError, TypeError):
++        ids = []
++    if not query or query == ids:
++        if ids == ["Z9cAtf"]:
++            return "alternate"
++        if ids == [IMAGE_SUBMIT_RPC]:
++            return "legacy"
++    if any(rpc in (IMAGE_SUBMIT_RPC, "Z9cAtf") for rpc in query + ids):
++        return "ambiguous"
++    return None
++
++
+ def _image_submit_payload(body: str) -> list[Any] | None:
+     """Read the measured ogiZ0b payload, never search prompt text for a model."""
+@@ -1051,9 +1070,20 @@
+ 
+ async def _guard_image_submit(route: Any, raw_request: Any,
+-                                     reference_ids: tuple[str, ...], model: ImageModel | None, selected_label: str | None = None, readback_context=None, prompt=None) -> str | None:
++                                     reference_ids: tuple[str, ...], model: ImageModel | None, selected_label: str | None = None, readback_context=None, prompt=None, *, kind="legacy", single_portrait=False) -> str | None:
+     body = _post_data(raw_request)
+     payload = _image_submit_payload(body)
+     evidence = _image_submit_evidence(body, reference_ids, model, selected_label, payload)
+-    problem = evidence["reason"]
++    problem = "unverified image submit envelope" if kind == "ambiguous" else evidence["reason"]
++    if kind == "alternate":
++        # The async wire has no trusted legacy model/seed offsets. Only the
++        # managed NB3 text-to-image path can defer verification to the listing.
++        problem = "unverified Z9cAtf image submit"
++        if (single_portrait and not reference_ids and model is ImageModel.BELUGA_THINKING_MED
++                and evidence["selected_model"] == "Nano Banana 3" and readback_context is not None
++                and isinstance(readback_context.get("baseline"), list)
++                and os.getenv("GFLOW_SHADOW_SUBMIT_MARKER")):
++            problem = None
++            evidence.update(rpc="Z9cAtf", request_hash=readback_context["request_hash"],
++                            actual_model=None, reason=None)
+     marker = os.getenv("GFLOW_SHADOW_SUBMIT_MARKER")
+     if marker:
+@@ -1066,5 +1096,7 @@
+             await route.abort()
+             return "submitted_request_uncertain: marker already used; reconcile before retry"
+-        if not problem and readback_context is not None:
++        if kind == "alternate" and not problem:
++            evidence.update(state="forwarded_unverified", attempted_at=target.stat().st_mtime)
++        elif not problem and readback_context is not None:
+             from flow_readback import bind_request, identity_hash
+             try:
+@@ -1072,6 +1104,7 @@
+             except Exception:
+                 problem = "image submission context could not be persisted"
+-        evidence.update(state="blocked_before_submission" if problem else "forwarded", reason=problem,
+-                        readback_hash=identity_hash(readback_context) if readback_context is not None and not problem else None)
++        if kind != "alternate" or problem:
++            evidence.update(state="blocked_before_submission" if problem else "forwarded", reason=problem,
++                            readback_hash=identity_hash(readback_context) if readback_context is not None and not problem else None)
+         temporary = target.with_suffix(target.suffix + ".tmp")
+         with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as handle:
+@@ -3456,8 +3489,15 @@
+ 
+         def is_image_submit(url: str) -> bool:
+-            return _rpcid(url) == IMAGE_SUBMIT_RPC
++            return "batchexecute" in url or _rpcid(url) in (IMAGE_SUBMIT_RPC, "Z9cAtf")
+ 
+         async def guard(route: Any, raw_request: Any) -> None:
+-            problem = await _guard_image_submit(route, raw_request, reference_ids, request.model, getattr(self, "_shadow_image_model_label", None), readback_context, request.prompt)
++            kind = _image_route_kind(str(raw_request.url), _post_data(raw_request))
++            if kind is None:
++                await route.continue_()
++                return
++            problem = await _guard_image_submit(
++                route, raw_request, reference_ids, request.model,
++                getattr(self, "_shadow_image_model_label", None), readback_context, request.prompt,
++                kind=kind, single_portrait=request.count == 1 and request.aspect == ImageAspect.PORTRAIT_THREE_FOUR)
+             log.info(
+                 "migrated.image_submit_guarded",
+--- a/src/gflow_cli/api/client.py
++++ b/src/gflow_cli/api/client.py
+@@ -762,4 +762,8 @@
+         # created before #472 (marker-gated stat afterwards; no-op off Windows).
+         ensure_profile_hardened(self.profile_dir)
++        # Service-worker interception can bypass Playwright page routes.
++        marker = os.path.basename(os.getenv("GFLOW_SHADOW_SUBMIT_MARKER", ""))
++        if marker.startswith("flow_image_attempt_") and marker.endswith(".submit"):
++            kwargs["service_workers"] = "block"
+         self._context = await self._launch_persistent_context(kwargs)
+         # Attach journal listeners BEFORE any navigation/submission that can

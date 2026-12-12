@@ -186,17 +186,17 @@ class ReleaseOneRecoveryTests(unittest.TestCase):
         self.assertEqual(generated,[])
         api.return_value.generate_from_json.assert_called_once()
 
-    def test_oct21_unknown_submit_blocks_replacement_until_noon_api_fallback(self):
+    def test_unknown_submit_blocks_replacement_until_final_api_fallback(self):
         with patch.object(FlowMediaClient,'_recover_pending',return_value=None), \
                 patch('flow_media_client.GoogleImageClient') as api:
             with self.assertRaises(FlowCommandError) as error:
                 FlowMediaClient()._generate_daily('image',{},self.output,
                     lambda result:self.fail('No replacement'),None)
-        self.assertEqual(error.exception.category,'request_identity_unverified')
+        self.assertEqual(error.exception.category,'awaiting_final_slot')
         api.assert_not_called()
         api_client=Mock()
         api_client.generate_from_json.side_effect=lambda request,path:Image.new('RGB',(768,1024)).save(path)
-        with patch('utils.get_pipeline_now',return_value=datetime(2026,10,23,12)), \
+        with patch('utils.get_pipeline_now',return_value=datetime(2026,10,23,13)), \
                 patch.object(FlowMediaClient,'_recover_pending',return_value=None), \
                 patch.object(FlowMediaClient,'_notify_transition'), \
                 patch('flow_media_client.GoogleImageClient',return_value=api_client):

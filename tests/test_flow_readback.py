@@ -79,6 +79,39 @@ class ReadbackTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaisesRegex(ReadbackIdentityError, 'Completed candidate changed'):
                         select_image(wrong, context, candidate=candidate)
 
+    def test_unobserved_nb3_requires_unique_prompt_time_workflow_and_settings(self):
+        data = self.context() | dict(model='BELUGA_THINKING_MED', unobserved_since=1000)
+        del data['seed']
+        with patch.multiple('flow_readback', FLOW_IMAGE_WIRE='BELUGA_THINKING_MED', FLOW_IMAGE_LISTING_CODE=38):
+            for change in ('baseline', 'prompt', 'too early', 'too late', 'no timestamp', 'model',
+                           'aspect', 'dimensions', 'ambiguous', 'workflow', 'known conflict'):
+                with self.subTest(change=change):
+                    payload = listing(fields=19, model=36 if change=='model' else 38,
+                                      aspect=1 if change=='aspect' else 4,
+                                      dimensions=(864,1152) if change=='dimensions' else (1752,2336))
+                    row = payload[2][0]
+                    row[5] = [[{'too early':999,'too late':1181,'no timestamp':None}.get(change,1001)]]
+                    parsed = decode_listing(payload,PROJECT)
+                    if change=='ambiguous':
+                        parsed['images'] *= 2
+                    if change=='workflow':
+                        row[2] = MEDIA
+                    request = data.copy()
+                    if change=='baseline':
+                        request['baseline'] = [MEDIA]
+                    if change=='prompt':
+                        request['prompt_hash'] = fingerprint('something else')
+                    with self.assertRaises(ReadbackUnavailable):
+                        select_image(parsed, request, media_id=WORKFLOW if change=='known conflict' else None)
+
+    def test_exact_match_missing_listing_fields_is_settings_mismatch(self):
+        from flow_readback import ReadbackImageSettingsMismatch
+        for bad in ([], {}, None, [None]):
+            parsed = decode_listing(listing(), PROJECT)
+            parsed['media'][MEDIA][6] = bad
+            with self.subTest(bad=bad), self.assertRaises(ReadbackImageSettingsMismatch):
+                select_image(parsed, self.context())
+
     def test_worker_distinguishes_exact_image_settings_mismatch(self):
         from contextlib import redirect_stdout
         from io import StringIO

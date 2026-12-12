@@ -161,11 +161,20 @@ regular pipeline's publishing lifecycle.
   prompts do not proceed to media generation.
 - Freeze prepared inputs before automatic media generation, including API-default
   and Telegram handoff. Later invocations reuse those inputs and completed assets.
-- Flow recovers an unresolved submission for up to five minutes, then uses its
-  remaining allowance (two image and two video submissions per date), then eligible
-  paid API fallback. Uncertain submissions count. Technical upload failures before
-  generation receive one setup retry. Explicit safety/account/CAPTCHA restrictions
-  and model mismatches block replacement; corrupt identities require reconciliation.
+- An uncertain Flow submission consumes an attempt. Never replace an uncertain
+  result. A confirmed failed generation can use the remaining allowance (two
+  submissions per stage per date). A technical upload failure before generation
+  receives one setup retry.
+- An untouched image submit marker is **not** proof of non-delivery. For Nano
+  Banana 3, search the original project for one new image matching the frozen
+  prompt, submission window, workflow, model, aspect and native 2K dimensions.
+  Repeat the checks on retrieval. A single managed NB3 Z9cAtf submit is
+  recorded as forwarded_unverified and requires this same listing proof.
+  Ambiguous submit envelopes are blocked before forwarding. If image or
+  video identity cannot be established, leave Flow stopped and
+  allow the 13:00 API fallback with the same verified inputs and daily reservation.
+  Explicit safety/account/CAPTCHA restrictions and invalid frozen inputs still
+  require reconciliation. Rescue stays local-only.
 - API media has one logical generation per stage/date across invocations. Accepted
   video requests resume by their saved ID; ambiguous creation responses never create replacements.
 - Stop new generation by 13:30 IST, retaining thirty minutes for finalization. The

@@ -509,7 +509,7 @@ class DailyFlowPolicyTests(unittest.TestCase):
                 patch('flow_media_client.GoogleImageClient', return_value=api):
             with self.assertRaises(FlowCommandError) as error:
                 client.generate_image({}, target)
-        self.assertEqual(error.exception.category,'request_identity_unverified')
+        self.assertEqual(error.exception.category,'awaiting_final_slot')
         flow.assert_not_called()
         api.generate_from_json.assert_not_called()
 
@@ -962,7 +962,146 @@ class DailyFlowPolicyTests(unittest.TestCase):
         self.assertEqual(saved['fallback_reason'], 'recovered_image_settings_mismatch')
         self.assertEqual(sum(c.args[1] == 'FLOW_IMAGE_READBACK_SETTINGS_MISMATCH' for c in notice.call_args_list), 1)
 
-    def test_real_recovery_identity_conflict_is_still_terminal_at_13(self):
+    def test_alternate_submit_recovers_exact_nb3_without_second_submit(self):
+        self._replay_nb3(alternate=True)
+
+    def test_bare_marker_recovers_exact_nb3_without_second_submit(self):
+        self._replay_nb3(alternate=False)
+
+    def _replay_nb3(self, alternate):
+        import asyncio
+        import time
+        import flow_readback as read
+        from tests.test_flow_readback import listing, PROJECT, MEDIA
+
+        os.environ.update(FLOW_IMAGE_MODEL='nano3', FLOW_PREFLIGHT_PROJECT_ID=PROJECT)
+        self.freeze()
+        target = self.root / 'generated_art.png'
+        marker = self.root / 'flow_image_attempt_1.submit'
+        context = marker.with_suffix('.context.json')
+        diagnostic = self.root / 'flow_image_diagnostics.json'
+        client = FlowMediaClient()
+        def submit(command, timeout, path):
+            self.assertEqual(path, marker)
+            marker.write_bytes(b'submit_attempted\n')
+            os.utime(marker,(1000.42,1000.42))
+            saved = client._read_diagnostics(diagnostic)
+            if alternate:
+                marker.write_text(json.dumps(dict(state='forwarded_unverified', rpc='Z9cAtf', attempted_at=1000.42,
+                    expected_model='BELUGA_THINKING_MED', selected_model='Nano Banana 3', request_hash=saved['request_hash'])))
+            context.write_text(json.dumps(dict(version=1, attempt=1, project_id=PROJECT, profile='shadow',
+                request_hash=saved['request_hash'], baseline=[], baseline_deadline=1026,
+                frozen_inputs_sha256=hashlib.sha256((self.root/'flow_inputs.json').read_bytes()).hexdigest(),
+                observer={'events': [{'event':'routing_active','at':1000.4},
+                                     {'event':'routing_removed','at':1181}]})))
+            raise FlowCommandError('image', 'post_submit_error', error_class='WireFormatError',
+                                   detail='submitted_request_uncertain')
+        calls = []
+        def worker(command, timeout):
+            mode = command[command.index('--mode')+1]
+            calls.append(mode)
+            saved = client._read_diagnostics(diagnostic)
+            result = asyncio.run(read.recover_context(Mock(), context, PROJECT, saved['request_hash'],
+                time.time()+2, Path(command[5]), mode=mode, candidate=saved.get('retrieval',{}).get('candidate')))
+            return (0, {'candidate':result} if mode=='search' else {'status':'downloaded','result':result})
+        async def download(_, image, path):
+            Image.new('RGB', image.dimensions).save(path)
+        payload = listing(model=38, fields=19, dimensions=(1752,2336), prompt='{}')
+        payload[2][0][5] = [[1001, 0]]
+        with patch.multiple(read, FLOW_IMAGE_LABEL='Nano Banana 3', FLOW_IMAGE_ENUM='BELUGA_THINKING_MED', FLOW_IMAGE_WIRE='BELUGA_THINKING_MED',
+                            FLOW_IMAGE_LISTING_CODE=38), \
+                patch.multiple('flow_media_client', FLOW_IMAGE_ENUM='BELUGA_THINKING_MED',
+                    FLOW_IMAGE_LABEL='Nano Banana 3', FLOW_IMAGE_WIRE='BELUGA_THINKING_MED', FLOW_IMAGE_ALIAS='nano3'), \
+                patch.object(read, 'snapshot', return_value=read.decode_listing(payload, PROJECT)), \
+                patch.object(read, 'download_image', side_effect=download), \
+                patch.object(client,'_recovery_command',side_effect=worker), \
+                patch.object(client,'_run_json',side_effect=submit) as cli, \
+                patch('flow_media_client.GoogleImageClient.generate_from_json') as api:
+            self.assertEqual(client.generate_image({}, target), target)
+            self.assertEqual(FlowMediaClient().generate_image({}, target), target)
+        cli.assert_called_once()
+        api.assert_not_called()
+        self.assertEqual(calls, ['search','retrieve'])
+        if alternate:
+            self.assertEqual(json.loads(marker.read_text())['state'], 'forwarded_unverified')
+        else:
+            self.assertEqual(marker.read_bytes(), b'submit_attempted\n')
+        self.assertEqual(client._read_diagnostics(diagnostic)['result']['images'][0]['media_name'], MEDIA)
+        self.assertIsNone(client._pending_submission(self.root))
+
+    def test_uncertain_image_never_resubmits_and_reserves_final_api_once(self):
+        self.freeze()
+        target = self.root / 'generated_art.png'
+        def submit(*args):
+            (self.root/'flow_image_attempt_1.submit').write_bytes(b'submit_attempted\n')
+            raise FlowCommandError('image', 'post_submit_error', error_class='WireFormatError')
+        with patch.object(FlowMediaClient, '_generate_image', side_effect=submit) as flow, \
+                patch('flow_media_client.GoogleImageClient') as api, patch('notifier.safe_notify_status',return_value=True):
+            api.return_value.generate_from_json.side_effect = self.save_image
+            for minute in (0,30):
+                with patch('utils.get_pipeline_now',return_value=datetime(2026,12,12,12,minute)), \
+                        self.assertRaisesRegex(FlowCommandError,'awaiting_final_slot'):
+                    FlowMediaClient().generate_image({},target)
+            api.assert_not_called()
+            with patch('utils.get_pipeline_now',return_value=datetime(2026,12,12,13)):
+                FlowMediaClient().generate_image({},target)
+                FlowMediaClient().generate_image({},target)
+            api.return_value.generate_from_json.assert_called_once()
+            flow.assert_called_once()
+
+    def test_corrupt_child_marker_cannot_veto_final_api_or_reopen_flow(self):
+        self.freeze()
+        target = self.root / 'generated_art.png'
+        def submit(*args):
+            (self.root/'flow_image_attempt_1.submit').write_bytes(b'{broken')
+            raise FlowCommandError('image','post_submit_error')
+        with patch.object(FlowMediaClient, '_generate_image', side_effect=submit) as flow, \
+                patch('flow_media_client.GoogleImageClient') as api, patch('notifier.safe_notify_status', return_value=True):
+            with self.assertRaises(FlowCommandError):
+                FlowMediaClient().generate_image({},target)
+            with patch('utils.get_pipeline_now',return_value=datetime(2026,12,12,14)), \
+                    patch.dict(os.environ,{'PIPELINE_TERMINAL_RESCUE_RUN':'true'}), self.assertRaises(FlowCommandError):
+                FlowMediaClient().generate_image({},target)
+            api.assert_not_called()
+            with patch('utils.get_pipeline_now',return_value=datetime(2026,12,12,13)):
+                api.return_value.generate_from_json.side_effect = TimeoutError()
+                with self.assertRaises(TimeoutError):
+                    FlowMediaClient().generate_image({},target)
+                with self.assertRaises(FlowCommandError):
+                    FlowMediaClient().generate_image({},target)
+            api.return_value.generate_from_json.assert_called_once()
+            flow.assert_called_once()
+
+    def test_final_search_cannot_consume_image_and_video_api_budget(self):
+        self.freeze()
+        clock = [1000.]
+        def submit(*args):
+            self.image_marker()
+            raise FlowCommandError('image', 'post_submit_error')
+        def search(command, timeout):
+            self.assertLessEqual(timeout,210)
+            clock[0] += timeout
+            return -1, {'error_class':'RecoveryWorkerTimeout'}
+        client = FlowMediaClient()
+        with patch('utils.get_pipeline_now',return_value=datetime(2026,12,12,13)), \
+                patch('flow_media_client.time.time',side_effect=lambda:clock[0]), \
+                patch.object(client,'_generation_seconds',side_effect=lambda:2800-clock[0]), \
+                patch.object(client,'_generate_image',side_effect=submit) as flow, \
+                patch.object(client,'_recovery_command',side_effect=search) as worker, \
+                patch('flow_media_client.GoogleImageClient') as api:
+            api.return_value.generate_from_json.side_effect = self.save_image
+            target = self.root/'generated_art.png'
+            with patch.object(client,'_generation_seconds',return_value=7200), \
+                    patch('utils.get_pipeline_now',return_value=datetime(2026,12,12,12,30)), \
+                    patch.object(client,'_recover_pending',return_value=None), self.assertRaises(FlowCommandError):
+                client.generate_image({},target)
+            client.generate_image({},target)
+            self.assertGreaterEqual(client._generation_seconds(),1560)
+            worker.assert_called_once()
+            api.return_value.generate_from_json.assert_called_once()
+            flow.assert_called_once()
+
+    def test_identity_conflict_stops_flow_but_allows_one_final_api(self):
         self.freeze()
         client = FlowMediaClient()
         target = self.root / 'generated_art.png'
@@ -977,11 +1116,45 @@ class DailyFlowPolicyTests(unittest.TestCase):
                 patch('utils.get_pipeline_now', return_value=datetime(2026, 10, 23, 13)), \
                 patch('flow_media_client.GoogleImageClient') as api, \
                 patch('notifier.safe_notify_status') as notice:
-            with self.assertRaisesRegex(FlowCommandError, 'request_identity_unverified'):
-                client.generate_image({}, target)
+            api.return_value.generate_from_json.side_effect = self.save_image
+            client.generate_image({}, target)
+            client.generate_image({}, target)
         flow.assert_called_once()
-        api.assert_not_called()
-        notice.assert_not_called()
+        api.return_value.generate_from_json.assert_called_once()
+        self.assertEqual(sum(call.args[1]=='FLOW_IMAGE_API_FALLBACK' for call in notice.call_args_list), 1)
+
+    def test_unobserved_video_identity_failure_uses_final_api_once_and_never_at_rescue(self):
+        self.freeze()
+        art = self.save_image({}, self.root/'generated_art.png')
+        target = self.root/'generated_video.mp4'
+        marker = self.root/'flow_video_attempt_1.submit'
+        def submit(*args):
+            marker.write_bytes(b'submit_attempted\n')
+            marker.with_suffix('.context.json').write_text('{}')
+            raise FlowCommandError('video', 'post_submit_error', error_class='WireFormatError')
+        worker = {'status':'identity_unverified', 'error_class':'ReadbackIdentityError'}
+        with patch.object(FlowMediaClient, '_generate_video', side_effect=submit) as flow, \
+                patch.object(FlowMediaClient, '_recovery_command', return_value=(3, worker)), \
+                patch.object(FlowMediaClient, '_probe_video', return_value=(1080,1920,8,True)), \
+                patch('flow_media_client.GoogleVideoClient') as api, patch('notifier.safe_notify_status',return_value=True):
+            with patch('utils.get_pipeline_now',return_value=datetime(2026,12,12,12,30)), self.assertRaises(FlowCommandError):
+                FlowMediaClient().generate_video('original',art,target)
+            api.assert_not_called()
+            with patch('utils.get_pipeline_now',return_value=datetime(2026,12,12,13)):
+                api.return_value.generate_from_image.side_effect = TimeoutError()
+                with self.assertRaises(TimeoutError):
+                    FlowMediaClient().generate_video('original',art,target)
+            with patch('utils.get_pipeline_now',return_value=datetime(2026,12,12,14)), \
+                    patch.dict(os.environ,{'PIPELINE_TERMINAL_RESCUE_RUN':'true'}), self.assertRaises(FlowCommandError):
+                FlowMediaClient().generate_video('original',art,target)
+            api.return_value.resume_operation.assert_not_called()
+            with patch('utils.get_pipeline_now',return_value=datetime(2026,12,12,13,1)):
+                api.return_value.resume_operation.side_effect = lambda path:path.write_bytes(b'video')
+                self.assertEqual(FlowMediaClient().generate_video('original',art,target),target)
+            api.return_value.generate_from_image.assert_called_once()
+            api.return_value.resume_operation.assert_called_once()
+            flow.assert_called_once()
+            self.assertEqual(marker.read_bytes(),b'submit_attempted\n')
 
     def test_video_guard_block_defers_and_reuses_flow_image_for_api(self):
         from flow_readback import identity_hash

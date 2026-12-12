@@ -484,6 +484,121 @@ class ImageSubmissionGuardTests(unittest.IsolatedAsyncioTestCase):
             route.abort.assert_awaited_once()
             route.continue_.assert_not_awaited()
 
+    async def test_image_guard_covers_alternate_batched_and_body_only_submits(self):
+        from gflow_cli.api.transports.migrated_composer import _image_route_kind
+        body = self.nano3_body()
+        base = 'https://flow.google.com/data/batchexecute'
+        for query, post, expected in [
+            ('ogiZ0b', body, 'legacy'),
+            ('Z9cAtf', 'f.req=[[["Z9cAtf","[]"]]]', 'alternate'),
+            ('status%2CZ9cAtf', '', 'ambiguous'),
+            ('', body.replace('ogiZ0b','Z9cAtf'), 'alternate'),
+            ('status,ogiZ0b', body, 'ambiguous'),
+            ('', body, 'legacy'),
+            ('future',body.replace('ogiZ0b','future'),None),
+            ('ogiZ0b',body.replace('[[[','[[["noise","[]"],[',1),'ambiguous'),
+            ('iFxMud', 'f.req=[[["iFxMud","[]"]]]', None),
+            ('unrelated', 'f.req=[[["unrelated","[]"]]]', None),
+        ]:
+            with self.subTest(query=query):
+                self.assertEqual(_image_route_kind(base+'?rpcids='+query,post),expected)
+
+    async def test_single_managed_nano3_alternate_records_before_forward_and_refuses_repeat(self):
+        import json
+        from gflow_cli.api.image import Model
+        from gflow_cli.api.transports.migrated_composer import _guard_image_submit
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp)/'flow_image_attempt_1.submit'
+            marker.write_bytes(b'submit_attempted\n')
+            async def continued():
+                evidence = json.loads(marker.read_text())
+                self.assertEqual(evidence['state'], 'forwarded_unverified')
+                self.assertEqual(evidence['rpc'], 'Z9cAtf')
+                self.assertIsNone(evidence['actual_model'])
+            route = MagicMock(continue_=AsyncMock(side_effect=continued), abort=AsyncMock())
+            context = dict(request_hash='a'*64, baseline=[])
+            with patch.dict(os.environ, {'GFLOW_SHADOW_SUBMIT_MARKER':str(marker)},clear=True):
+                for _ in range(2):
+                    await _guard_image_submit(route, MagicMock(post_data='f.req=[[["Z9cAtf","[]"]]]'), (),
+                        Model.BELUGA_THINKING_MED, 'Nano Banana 3', context, 'fixture',
+                        kind='alternate', single_portrait=True)
+            route.continue_.assert_awaited_once()
+            route.abort.assert_awaited_once()
+
+    async def test_prompt_bearing_background_rpc_before_and_after_submit_never_claims_marker(self):
+        import json
+        from gflow_cli.api.image import Aspect, GenerateImageRequest, Model
+        from gflow_cli.exceptions import WireFormatError
+        page = MagicMock(route=AsyncMock(), unroute=AsyncMock())
+        composer = MigratedComposer()
+        composer._shadow_image_model_label = 'Nano Banana 3'
+        context = dict(request_hash='a'*64, baseline=[])
+
+        async def click(*args, **kwargs):
+            _, guard = page.route.await_args.args
+
+            async def send(rpc, *, abort=False):
+                route = MagicMock(abort=AsyncMock(), continue_=AsyncMock())
+                body = 'f.req=' + json.dumps([[[rpc, 'cloud BELUGA ogiZ0b Z9cAtf']]])
+                await guard(route, MagicMock(url='https://flow.google.com/batchexecute?rpcids='+rpc, post_data=body))
+                if abort:
+                    route.abort.assert_awaited_once()
+                    route.continue_.assert_not_awaited()
+                else:
+                    route.continue_.assert_awaited_once()
+                    route.abort.assert_not_awaited()
+
+            self.assertEqual(marker.read_bytes(), b'submit_attempted\n')
+            await send('WuwhI')
+            self.assertEqual(marker.read_bytes(), b'submit_attempted\n')
+            await send('Z9cAtf')
+            forwarded = marker.read_bytes()
+            self.assertEqual(json.loads(forwarded)['state'], 'forwarded_unverified')
+            await send('WuwhI')
+            self.assertEqual(marker.read_bytes(), forwarded)
+            await send('Z9cAtf', abort=True)
+            self.assertEqual(marker.read_bytes(), forwarded)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp)/'flow_image_attempt_1.submit'
+            with patch.dict(os.environ, {'GFLOW_SHADOW_SUBMIT_MARKER':str(marker),
+                                         'GFLOW_SHADOW_REQUEST_HASH':context['request_hash']}, clear=True), \
+                    patch('flow_readback.prepare_image', return_value=context), \
+                    patch('flow_readback.observe_rpc'), patch('flow_readback.note_video_lifecycle'), \
+                    patch.object(MigratedComposer,'_pre_submit_gate',new=AsyncMock(return_value=AsyncMock())), \
+                    patch.object(MigratedComposer,'_click',new=AsyncMock(side_effect=click)), \
+                    self.assertRaises(WireFormatError):
+                await composer.submit_images_and_observe(page, GenerateImageRequest(
+                    prompt='cloud',model=Model.BELUGA_THINKING_MED,aspect=Aspect.PORTRAIT_THREE_FOUR))
+
+    async def test_unmanaged_alternate_aborts_without_blocking_other_rpcs(self):
+        import json
+        from gflow_cli.api.image import Model, GenerateImageRequest
+        from gflow_cli.exceptions import WireFormatError
+        page = MagicMock(route=AsyncMock(), unroute=AsyncMock())
+        blocked = MagicMock(abort=AsyncMock(), continue_=AsyncMock())
+        background = MagicMock(abort=AsyncMock(), continue_=AsyncMock())
+        async def click(*args, **kwargs):
+            predicate, guard = page.route.await_args.args
+            base = 'https://flow.google.com/data/batchexecute?rpcids='
+            self.assertTrue(predicate(base+'Z9cAtf'))
+            await guard(background, MagicMock(url=base+'status', post_data='f.req=[[["status","[]"]]]'))
+            await guard(blocked, MagicMock(url=base+'Z9cAtf', post_data='f.req=[[["Z9cAtf","[]"]]]'))
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp)/'flow_image_attempt_1.submit'
+            with patch.dict(os.environ, {'GFLOW_SHADOW_SUBMIT_MARKER':str(marker)},clear=True), \
+                    patch.object(MigratedComposer,'_pre_submit_gate',new=AsyncMock(return_value=AsyncMock())), \
+                    patch.object(MigratedComposer,'_click',new=AsyncMock(side_effect=click)), \
+                    self.assertRaises(WireFormatError):
+                await MigratedComposer().submit_images_and_observe(page,
+                    GenerateImageRequest(prompt='cloud',model=Model.BELUGA_THINKING_MED))
+            evidence = json.loads(marker.read_text())
+            self.assertEqual(evidence['state'],'blocked_before_submission')
+            self.assertIn('Z9cAtf',evidence['reason'])
+        blocked.abort.assert_awaited_once()
+        blocked.continue_.assert_not_awaited()
+        background.continue_.assert_awaited_once()
+
     async def test_text_to_image_registers_guard_and_blocks_wrong_model(self):
         import json
         from gflow_cli.api.image import Model, GenerateImageRequest

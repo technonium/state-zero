@@ -212,18 +212,60 @@ def bind_request(data, marker, payload, prompt):
     save(context_path(marker), data)
 
 
+def unverified_image_marker(evidence, request_hash):
+    return (isinstance(evidence, dict) and evidence.get('state') == 'forwarded_unverified'
+            and FLOW_IMAGE_LISTING_CODE == 38 and evidence.get('rpc') == 'Z9cAtf'
+            and evidence.get('expected_model') == FLOW_IMAGE_ENUM and evidence.get('selected_model') == FLOW_IMAGE_LABEL
+            and evidence.get('request_hash') == request_hash and evidence.get('actual_model') is None
+            and type(evidence.get('attempted_at')) in (int, float))
+
+
+def _unobserved_image(context_file, marker, data, evidence):
+    """Reconstruct only the expected request. Never synthesize a seed or a forwarded marker."""
+    from google_image_client import GoogleImageClient
+    try:
+        manifest = json.loads(context_file.with_name('flow_inputs.json').read_bytes())
+        raw = context_file.with_name('image_prompt.json').read_bytes()
+        # The exclusive marker is written immediately before the click. Routing
+        # starts up to five seconds earlier while the button becomes enabled.
+        clicked = evidence['attempted_at'] if evidence else marker.stat().st_mtime
+        started, = [e['at'] for e in data['observer']['events'] if e['event'] == 'routing_active']
+        if (FLOW_IMAGE_LISTING_CODE != 38 or manifest['settings']['FLOW_IMAGE_MODEL'] != 'nano3'
+                or hashlib.sha256(raw).hexdigest() != manifest['files']['image_prompt.json']
+                or type(started) not in (float, int) or not 0 < started <= clicked + .001
+                or clicked > started + 6 or clicked > time.time()
+                or 'seed' in data or 'kind' in data):
+            raise ValueError
+        prompt = GoogleImageClient._build_prompt_from_json(json.loads(raw))
+    except (KeyError, ValueError, TypeError, OSError, AttributeError):
+        raise ReadbackIdentityError('Unobserved image context incomplete') from None
+    return data | dict(model=FLOW_IMAGE_WIRE, aspect=4, count=1,
+                       prompt_hash=fingerprint(prompt), unobserved_since=int(clicked))
+
+
 def select_image(listing, data, *, media_id=None, candidate=None):
+    since = data.get('unobserved_since')
     if data.get('baseline') is None:
         raise ReadbackUnsupported('Baseline unavailable')
     if (data.get('version') != 1 or not isinstance(data.get('baseline'), list)
             or any(not isinstance(item, str) for item in data['baseline'])
             or data.get('model') != FLOW_IMAGE_WIRE or data.get('aspect') != 4 or data.get('count') != 1
-            or type(data.get('seed')) is not int or not re.fullmatch('[0-9a-f]{64}', data.get('prompt_hash', ''))):
+            or (since is None and type(data.get('seed')) is not int) or not re.fullmatch('[0-9a-f]{64}', data.get('prompt_hash', ''))):
         raise ReadbackIdentityError('Incomplete image readback identity')
     matches = []
     for image in listing['images']:
         if (image.media_id not in data['baseline'] and image.project_id == data['project_id']
-                and image.seed == data['seed'] and fingerprint(image.prompt) == data['prompt_hash']):
+                and (since is not None or image.seed == data['seed']) and fingerprint(image.prompt) == data['prompt_hash']):
+            if since is not None:
+                row = listing['media'][image.media_id]
+                try:
+                    created = row[5][0][0]
+                except (IndexError, KeyError, TypeError):
+                    raise ReadbackIdentityError('Image creation time unavailable') from None
+                if type(created) is not int or not image.workflow_id or row[2] != image.workflow_id:
+                    raise ReadbackIdentityError('Unverified image workflow or creation time')
+                if not since <= created <= since + 180:
+                    continue
             matches.append(image)
     data['candidate_count'] = len(matches)
     if not matches:
@@ -238,11 +280,16 @@ def select_image(listing, data, *, media_id=None, candidate=None):
         if (image.media_id != expected['media_name'] or image.workflow_id != expected['workflow_id']
                 or list(image.dimensions) != candidate['dimensions']):
             raise ReadbackIdentityError('Completed candidate changed before retrieval')
-    details = listing['media'][image.media_id][6][0]
-    if len(details) < 15 or type(details[8]) is not int or type(details[14]) is not int:
+    try:
+        details = listing['media'][image.media_id][6][0]
+    except (IndexError, KeyError, TypeError):
+        raise ReadbackImageSettingsMismatch('Recovered image settings missing') from None
+    if not isinstance(details, list) or len(details) < 15 or type(details[8]) is not int or type(details[14]) is not int:
         raise ReadbackImageSettingsMismatch('Recovered image settings could not be read')
     if details[8] != FLOW_IMAGE_LISTING_CODE or details[14] != 4:
         raise ReadbackImageSettingsMismatch('Recovered image settings differ')
+    if since is not None and tuple(image.dimensions) != (1752, 2336):
+        raise ReadbackImageSettingsMismatch('Unobserved NB3 image dimensions differ')
     if min(image.dimensions) < 512 or abs(image.dimensions[0] / image.dimensions[1] - .75) > .015:
         raise ReadbackUnavailable('Recovered image dimensions differ')
     return image
@@ -337,7 +384,11 @@ async def recover_context(client, context_file, project, request_hash, deadline,
     try:
         data = json.loads(context_file.read_text())
         frozen_hash = hashlib.sha256(context_file.with_name('flow_inputs.json').read_bytes()).hexdigest()
-        evidence = json.loads(marker.read_text())
+        raw_marker = marker.read_bytes()
+        unobserved = raw_marker == b'submit_attempted\n' and marker.name.startswith('flow_image_attempt_')
+        evidence = {} if unobserved else json.loads(raw_marker)
+        if not isinstance(evidence, dict) or not isinstance(data, dict) or 'unobserved_since' in data:
+            raise ValueError
     except (OSError, ValueError):
         raise ReadbackIdentityError('Private recovery evidence unreadable') from None
     if (data.get('version') != 1 or data.get('project_id') != project
@@ -349,7 +400,9 @@ async def recover_context(client, context_file, project, request_hash, deadline,
     if not number or data.get('attempt') != int(number[1]):
         raise ReadbackIdentityError('Saved attempt identity changed')
     video = data.get('kind') == 'video'
-    if video:
+    if unobserved or (marker.name.startswith('flow_image_attempt_') and unverified_image_marker(evidence, request_hash)):
+        data = _unobserved_image(context_file, marker, data, evidence)
+    elif video:
         try:
             source_hash=hashlib.sha256(context_file.with_name('flow_start_frame.png').read_bytes()).hexdigest()
         except OSError:
@@ -391,6 +444,9 @@ async def recover_candidate(client, context_file, data, deadline, output, mode, 
                     count=1,model=FLOW_IMAGE_ENUM,images=[dict(media_name=image.media_id,workflow_id=image.workflow_id,
                     model_name_type=FLOW_IMAGE_WIRE,aspect_ratio='IMAGE_ASPECT_RATIO_PORTRAIT_THREE_FOUR')])
                 selected={'dimensions':list(image.dimensions)}
+                if 'unobserved_since' in data:
+                    result['identity_source'] = 'exact_nb3_listing'
+                    result['images'][0]['model_name_type'] = None  # No wire key was observed.
             recovery_phase('match')
             found=dict(kind='video' if video else 'image',context_sha256=context_hash,result=result,**selected)
             if mode=='search':

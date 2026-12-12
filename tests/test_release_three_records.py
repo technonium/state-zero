@@ -150,7 +150,8 @@ class ReleaseThreeRecordTests(unittest.TestCase):
         def failed_then_upload_then_sent(command, timeout, marker):
             number = int(marker.stem.rsplit('_', 1)[1])
             if number == 1:
-                marker.write_text('submit_attempted\n')
+                marker.write_text(json.dumps({'state': 'forwarded', 'expected_model': 'NARWHAL',
+                    'actual_model': 'BELUGA', 'selected_model': 'Nano Banana 2.1'}))
                 raise FlowCommandError('image', 'generation_failed', retryable=True)
             if number == 2:
                 raise FlowCommandError('image', 'pre_submit_transient', error_class='UploadResponseUnavailableError')

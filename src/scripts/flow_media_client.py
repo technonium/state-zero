@@ -186,13 +186,13 @@ class FlowMediaClient:
                 if not isinstance(failure, dict):
                     failure = {}
                     raise ValueError("Invalid failure")
-                states = [json.loads(marker.read_text())["state"] for marker in markers]
                 canonical = directory / name
                 if (saved.get("selected_sha256") and canonical.is_file() and not failure
                         and hashlib.sha256(canonical.read_bytes()).hexdigest() == saved["selected_sha256"]):
                     continue
                 if not markers:
                     continue
+                states = [json.loads(marker.read_text())["state"] for marker in markers]
                 if (states and all(state == "blocked_before_submission" for state in states)
                         and failure.get("category") in {"pre_submit_transient", "pre_submit_timeout", "auth_required", "blocked_before_submission"}):
                     continue
@@ -322,7 +322,24 @@ class FlowMediaClient:
                     if candidate.is_file() and hashlib.sha256(candidate.read_bytes()).hexdigest() == previous['selected_sha256']:
                         return self._finish_daily(stage, output, diagnostics, previous['provider'], candidate)
             self._write_diagnostics(diagnostics, {'request_hash': fingerprint})
-            return self._generate_daily(stage, request, output, generate, image_path)
+            try:
+                return self._generate_daily(stage, request, output, generate, image_path)
+            except FlowCommandError as exc:
+                # Only Flow evidence failed. Frozen inputs, the parent and publication
+                # safeguards above are independent and must never be bypassed.
+                if (exc.category not in {
+                        'request_identity_unverified', 'original_asset_changed', 'validation_failed',
+                        'pre_submit_terminal', 'pre_submit_unknown', 'pre_submit_ui_blocked',
+                        'local_processing_failed', 'execution_busy', 'generation_failed'}
+                        or os.getenv('FLOW_API_FALLBACK_ENABLED', 'false').lower() != 'true'
+                        or not self._omni_final_slot() or os.getenv('STATE_ZERO_LOCAL_ONLY_DEADLINE')):
+                    raise
+                current = self._read_diagnostics(diagnostics)
+                if (current.get('api_reserved') or current.get('selected_sha256')
+                        or current.get('request_hash') != fingerprint or api_record.exists()
+                        or (current.get('failure') or {}).get('category') == 'provider_rejected'):
+                    raise
+                return self._paid_fallback(stage, request, output, image_path, exc.category)
 
     @staticmethod
     def _daily_attempts(stage: str, diagnostics: Path) -> list[dict]:
@@ -355,6 +372,10 @@ class FlowMediaClient:
             try:
                 raw = marker.read_text()
                 evidence = {'state': 'attempted'} if raw == 'submit_attempted\n' else json.loads(raw)
+                from flow_readback import unverified_image_marker
+                if stage == 'image' and unverified_image_marker(evidence, saved.get('request_hash')):
+                    attempt['submission'] = 'attempted'
+                    continue
                 if not isinstance(evidence, dict) or raw != 'submit_attempted\n' and evidence.get('state') not in {'forwarded', 'blocked_before_submission'}:
                     raise invalid
                 blocked = evidence['state'] == 'blocked_before_submission'
@@ -420,16 +441,33 @@ class FlowMediaClient:
                 raise FlowCommandError(stage,'request_identity_unverified')
         return True
 
+    @staticmethod
+    def _api_budget(stage):
+        video = int(os.getenv('GOOGLE_VIDEO_TIMEOUT_SECONDS', '900')) + 480
+        return 180 + min(1500, video) if stage == 'image' else video
+
     def _generate_daily(self, stage: str, request: dict, output: Path, generate, image_path: Path | None) -> Path:
         diagnostics = output.with_name(f'flow_{stage}_diagnostics.json')
         flow_timeout = 600 if stage == 'image' else 1500
-        api_timeout = 180 if stage == 'image' else int(os.getenv('GOOGLE_VIDEO_TIMEOUT_SECONDS', '900')) + 480
         fallback_enabled = os.getenv('FLOW_API_FALLBACK_ENABLED', 'false').lower() == 'true'
-        following_video = (min(1500, int(os.getenv('GOOGLE_VIDEO_TIMEOUT_SECONDS', '900')) + 480)
-                           if fallback_enabled else 1500) if stage == 'image' else 0
-        flow_reserve = api_timeout if stage == 'video' and fallback_enabled else following_video
+        if stage == 'image':
+            flow_reserve = min(1500, self._api_budget('video')) if fallback_enabled else 1500
+        else:
+            flow_reserve = self._api_budget('video') if fallback_enabled else 0
+        if os.getenv('PIPELINE_TERMINAL_RESCUE_RUN', '').lower() == 'true' and not os.getenv('STATE_ZERO_LOCAL_ONLY_DEADLINE'):
+            raise FlowCommandError(stage, 'local_completion_unavailable', retryable=True)
         while True:
             saved = FlowMediaClient._read_diagnostics(diagnostics)
+            if saved.get('api_reserved'):
+                if os.getenv('STATE_ZERO_LOCAL_ONLY_DEADLINE'):
+                    raise FlowCommandError(stage, 'local_completion_unavailable', retryable=True)
+                if stage != 'video':
+                    raise FlowCommandError(stage, 'submission_uncertain', submission_state='api_attempted')
+                client = GoogleVideoClient()
+                client.generation_deadline = time.time() + max(0, self._generation_seconds())
+                candidate = output.with_name(f'.{output.stem}.api{output.suffix}')
+                client.resume_operation(candidate)
+                return self._finish_daily(stage, output, diagnostics, 'google_api', candidate)
             attempts = self._daily_attempts(stage, diagnostics)
             # A guard block stops Flow for this stage and preserves the final-slot API path.
             blocked = any(a.get('submission') == 'blocked_before_submission' for a in attempts)
@@ -450,14 +488,6 @@ class FlowMediaClient:
                     raise FlowCommandError(stage, 'local_completion_unavailable', retryable=True)
                 generate(local)
                 return self._finish_daily(stage, output, diagnostics, 'flow')
-            if saved.get('api_reserved'):
-                if stage != 'video':
-                    raise FlowCommandError(stage, 'submission_uncertain', submission_state='api_attempted')
-                client = GoogleVideoClient()
-                client.generation_deadline = time.time() + max(0, self._generation_seconds())
-                candidate = output.with_name(f'.{output.stem}.api{output.suffix}')
-                client.resume_operation(candidate)
-                return self._finish_daily(stage, output, diagnostics, 'google_api', candidate)
             if error and error.category == 'local_processing_failed':
                 local = self._local_result(stage, saved.get('result'), output, saved.get('original_sha256'))
                 if not local:
@@ -506,12 +536,17 @@ class FlowMediaClient:
             current=FlowMediaClient._read_diagnostics(diagnostics)
             identified=bool(current.get('retrieval',{}).get('candidate'))
             last_sent_failure = (submitted[-1].get('failure') or {}) if submitted else {}
-            confirmed_failure = last_sent_failure.get('category') == 'generation_failed' and last_sent_failure.get('retryable') is True
+            confirmed_failure = ((stage == 'video' or (submitted and submitted[-1]['submission'] == 'forwarded'))
+                                 and last_sent_failure.get('category') == 'generation_failed'
+                                 and last_sent_failure.get('retryable') is True)
             unresolved=bool(used and not identified and not confirmed_failure and not recovered_settings_differ)
-            from utils import get_pipeline_now
-            if stage == 'image' and unresolved and get_pipeline_now().hour < 12:
-                raise FlowCommandError(stage,'request_identity_unverified',
-                    detail='Submitted result remains unresolved; retry read-only search next slot. Paid API is eligible from 12:00 IST.')
+            if stage == 'image' and (unresolved or last.get('submission') == 'attempted') and not self._omni_final_slot():
+                if not fallback_enabled:
+                    raise FlowCommandError(stage, 'request_identity_unverified')
+                if last.get('submission') == 'attempted':
+                    self._notify_transition(diagnostics, 'FLOW_IMAGE_UNOBSERVED',
+                        'Flow image submission may have succeeded. Only exact recovery is allowed before 13:00.')
+                raise FlowCommandError(stage, 'awaiting_final_slot', retryable=True)
             skip_flow = blocked or recovered_settings_differ or identified or unresolved or pre_submit >= 2 or error and error.category == 'credits_exhausted'
             if used < 2 and not skip_flow and self._generation_seconds() >= flow_timeout + flow_reserve:
                 number = max([a['number'] for a in attempts], default=0) + 1
@@ -602,23 +637,29 @@ class FlowMediaClient:
             if stage == 'video' and not self._omni_final_slot():
                 raise FlowCommandError(stage, 'awaiting_final_slot', retryable=True,
                                        detail='Video not ready; Omni creation is eligible from 13:00 IST.')
-            if not fallback_enabled or self._generation_seconds() < api_timeout + following_video:
-                raise FlowCommandError(stage, 'generation_window_exhausted' if self._generation_seconds() < api_timeout else 'attempts_exhausted',
-                                       detail='Fresh generation budget exhausted; existing emergency rescue remains available.')
-            self._write_diagnostics(diagnostics, {'api_reserved': True,
-                'fallback_reason': ('unresolved_at_final_slot' if stage == 'video' else 'unresolved_at_noon')
-                if unresolved else error.category if error else 'generation_window'})
-            self._notify_transition(diagnostics, f'FLOW_{stage.upper()}_API_FALLBACK',
-                                    f'Paid Google MEDIA API {stage} request reserved; dispatch follows. Provider acceptance/charge is not yet confirmed.')
-            client = GoogleImageClient() if stage == 'image' else GoogleVideoClient()
-            client.router.retry_ambiguous_calls = False
-            client.generation_deadline = time.time() + max(0, self._generation_seconds())
-            candidate = output.with_name(f'.{output.stem}.api{output.suffix}')
-            if stage == 'image':
-                client.generate_from_json(request, candidate)
-            else:
-                client.generate_from_image(request['prompt'], image_path, candidate)
-            return self._finish_daily(stage, output, diagnostics, 'google_api', candidate)
+            if not fallback_enabled:
+                raise FlowCommandError(stage, 'attempts_exhausted')
+            reason = 'unresolved_at_final_slot' if unresolved else error.category if error else 'generation_window'
+            return self._paid_fallback(stage, request, output, image_path, reason)
+
+    def _paid_fallback(self, stage, request, output, image_path, reason):
+        diagnostics = output.with_name(f'flow_{stage}_diagnostics.json')
+        if self._read_diagnostics(diagnostics).get('api_reserved'):
+            raise FlowCommandError(stage, 'submission_uncertain', submission_state='api_attempted')
+        if self._generation_seconds() < self._api_budget(stage):
+            raise FlowCommandError(stage, 'generation_window_exhausted')
+        self._write_diagnostics(diagnostics, {'api_reserved': True, 'fallback_reason': reason})
+        self._notify_transition(diagnostics, f'FLOW_{stage.upper()}_API_FALLBACK',
+            f'Paid Google MEDIA API {stage} request reserved ({reason}); dispatch follows. Provider acceptance/charge is not yet confirmed.')
+        client = GoogleImageClient() if stage == 'image' else GoogleVideoClient()
+        client.router.retry_ambiguous_calls = False
+        client.generation_deadline = time.time() + max(0, self._generation_seconds())
+        candidate = output.with_name(f'.{output.stem}.api{output.suffix}')
+        if stage == 'image':
+            client.generate_from_json(request, candidate)
+        else:
+            client.generate_from_image(request['prompt'], image_path, candidate)
+        return self._finish_daily(stage, output, diagnostics, 'google_api', candidate)
 
     def _finish_daily(self, stage: str, output: Path, diagnostics: Path, provider: str, candidate: Path | None = None) -> Path:
         candidate = candidate or output
@@ -693,7 +734,8 @@ class FlowMediaClient:
         if retrieval.get('candidate'):
             return self._readback_media(diagnostics.with_name(f'flow_{stage}_attempt_{attempt["number"]}.context.json'),
                 saved['request_hash'],output,attempt.get('recovery_deadline',now),stage=stage)
-        if (attempt.get('failure') or {}).get('category')=='generation_failed':
+        if ((attempt.get('failure') or {}).get('category')=='generation_failed'
+                and not (stage == 'image' and attempt.get('submission') == 'attempted')):
             return None
         if 'recovery_deadline' not in attempt:
             attempt['recovery_deadline'] = time.time() + min(300, max(0, self._generation_seconds()))
@@ -725,7 +767,9 @@ class FlowMediaClient:
         command = [sys.executable, str(script), os.getenv('FLOW_PREFLIGHT_PROJECT_ID', ''), '--context',
                    str(context_file), str(recovery / (context_file.stem + ('.mp4' if stage == 'video' else '.png'))), str(deadline), request_hash]
         if known:
-            media = known.get('media_id') if stage == 'video' else (known.get('images') or [{}])[0].get('media_name')
+            media = known.get('media_id')
+            if stage == 'image' and not media:
+                media = (known.get('images') or [{}])[0].get('media_name')
             if media:
                 command.append(media)
                 if stage == 'video' and known.get('workflow_id'):
@@ -739,7 +783,14 @@ class FlowMediaClient:
         technical_errors={'TargetClosedError','BrowserSessionClosedError',
             'NetworkError','TimeoutError','ConnectionError','OSError','ReadbackUnavailable','RecoveryWorkerTimeout'}
         retrieval=saved.get('retrieval',{})
-        cutoff=time.time()+max(0,self._generation_seconds())
+        remaining = self._generation_seconds()
+        generation_cutoff = time.time() + max(0, remaining)
+        if os.getenv('FLOW_API_FALLBACK_ENABLED', 'false').lower() == 'true':
+            # Reserve this stage’s API and any following stage, plus teardown.
+            reserve = self._api_budget(stage)
+            if remaining >= reserve:
+                remaining -= reserve + 30
+        cutoff=time.time()+max(0,remaining)
         slot=int(time.time()//1800)
         if count.get('search_slot')!=slot:
             count.update(search_slot=slot,search_launches=0,
@@ -846,7 +897,7 @@ class FlowMediaClient:
                         from utils import get_pipeline_now
                         deadline_limit = get_pipeline_now().replace(hour=13, minute=30, second=0, microsecond=0).timestamp()
                     retrieval={'version':1,'context_file':context_file.name,'candidate':candidate,
-                               'deadline':min(deadline_limit,cutoff),'attempts':0}
+                               'deadline':min(deadline_limit,generation_cutoff),'attempts':0}
                     self._write_diagnostics(diagnostic,{'retrieval':retrieval})
                     continue
                 if not retrieval.get('reply'):
@@ -1228,10 +1279,19 @@ class FlowMediaClient:
                             submission.get("expected_model") == FLOW_IMAGE_ENUM and
                             submission.get("actual_model") == FLOW_IMAGE_WIRE and
                             submission.get("selected_model") == FLOW_IMAGE_LABEL)
+        if recovered and payload.get('identity_source') == 'exact_nb3_listing' and marker:
+            from flow_readback import unverified_image_marker
+            candidate = saved.get('retrieval', {}).get('candidate') or {}
+            model_confirmed = (
+                FLOW_IMAGE_ALIAS == 'nano3'
+                and (marker.read_bytes() == b'submit_attempted\n' or unverified_image_marker(submission, saved['request_hash']))
+                and candidate.get('context_sha256') == hashlib.sha256(marker.with_suffix('.context.json').read_bytes()).hexdigest()
+                and candidate.get('dimensions') == [1752, 2336] and saved.get('result') == payload
+                and candidate.get('result', {}).get('images') == [{k:v for k,v in item.items() if k != 'local_path'}])
         if (payload.get("model") != FLOW_IMAGE_ENUM or
                 wire_model not in (None, FLOW_IMAGE_WIRE) or
                 not model_confirmed):
-            raise FlowCommandError('image', 'provider_rejected', detail='Flow image MODEL differs from requested settings')
+            raise FlowCommandError('image', 'request_identity_unverified', detail='Flow image MODEL differs from requested settings')
         try:
             if not item.get("local_path"):
                 raise FileNotFoundError("Image download missing")
@@ -1413,7 +1473,7 @@ class FlowMediaClient:
         if (not payload.get("succeeded") or request.get("count") != 1 or
                 request.get("model") != FLOW_VIDEO_RESULT or request.get("mode") != "i2v" or
                 request.get("aspect") != "portrait"):
-            raise FlowCommandError('video', 'provider_rejected', detail='Flow video MODEL or SETTINGS differ')
+            raise FlowCommandError('video', 'request_identity_unverified', detail='Flow video MODEL or SETTINGS differ')
         width, height, duration, has_audio = self._validate_original('video', source, saved.get('original_sha256'))
         from google_video_client import first_video_cut
         rejected = any((a.get('failure') or {}).get('error_class') == 'FlowVideoCut'
